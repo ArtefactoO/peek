@@ -1,0 +1,31 @@
+[package]
+name = "peek"
+version = "0.1.0"
+edition = "2021"
+description = "Static polyglot codemap, doc-lint, arch-lint, UI/i18n policy, and skills CLI for AI-assisted repositories"
+license = "MIT"
+repository = "https://github.com/ArtefactoO/peek"
+readme = "README.md"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+globset = "0.4"
+regex = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "1.2"
+tree-sitter = "0.27"
+tree-sitter-go = "0.25"
+tree-sitter-python = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+walkdir = "2.5"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

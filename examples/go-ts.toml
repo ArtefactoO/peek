@@ -1,0 +1,141 @@
+# Example for peek v0.1.0.
+[project]
+name = "example-go-ts"
+summary = "Go backend + React/Vite SPA + PostgreSQL."
+
+[codemap]
+output = "docs/CODEMAP.md"
+max_symbols_per_module = 10
+include_dirs = ["cmd", "internal", "web/src"]
+exclude_patterns = ["_test.go", ".test.ts", ".test.tsx", "testdata", "schema.d.ts", "fonts"]
+openapi = "web/openapi.json"
+extra_routes_dirs = ["internal/fleet"]
+migrations_dir = "migrations"
+adrs_dir = "docs/adr"
+env_file = ".env.example"
+package_json = "web/package.json"
+show_module_deps = true
+strip_dead_doc_refs = true
+
+[frontend]
+routes_file = "web/src/main.tsx"
+primitives_files = ["web/src/components/ui.tsx"]
+token_files = ["web/src/theme.css"]
+api_scan_dirs = ["web/src/api", "web/src/routes", "web/src/components"]
+
+[doc_lint]
+include = ["AGENTS.md", "README.md", "docs/**/*.md", "internal/*/AGENTS.md", "web/AGENTS.md"]
+forbid_line_refs = true
+check_relative_links = true
+check_anchors = true
+check_backtick_paths = true
+max_agents_lines = 80
+max_domain_agents_lines = 45
+
+[arch_lint]
+forbid_cycles = true
+# Exempt individual directed edges when a dependency is intentional.
+# allow_cycle_edges = ["web/src/api -> web/src/components"]
+
+[[arch_lint.rules]]
+name = "ui-components-no-routes"
+from = ["web/src/components/**"]
+forbid_imports = ["web/src/routes"]
+reason = "переиспользуемые UI-компоненты не должны зависеть от страниц"
+
+[[arch_lint.rules]]
+name = "ui-no-raw-fetch"
+from = ["web/src/routes/**", "web/src/components/**"]
+forbid_pattern = "\\bfetch\\s*\\("
+reason = "сетевые запросы должны идти через web/src/api/client.ts"
+
+[[arch_lint.rules]]
+name = "ui-no-hardcoded-colors"
+from = ["web/src/routes/**", "web/src/components/**"]
+forbid_pattern = "(?:#[0-9a-fA-F]{3,8}\\b|\\brgba?\\s*\\()"
+reason = "используйте CSS-токены из web/src/theme.css"
+
+[arch_lint.file_size]
+max_lines = 600
+strict_ratchet = true
+
+# Run peek sync --ratchet to tighten legacy allowances.
+[arch_lint.file_size.allow_max]
+"internal/compiler/compiler.go" = 900
+
+[arch_lint.comments]
+forbid_commented_code = true
+check_doc_refs = true
+only_changed = true
+# only_changed_base = "origin/main"
+
+[arch_lint.duplicates]
+min_lines = 18
+normalize_literals = true
+similarity = 0.85
+
+[arch_lint.sql_safety]
+# Uses codemap.migrations_dir by default. All five safety rules are enabled.
+only_changed = true
+# allow_files = ["migrations/0001_*.sql"]
+
+# Review base-scoped changes with peek impact --base origin/main --brief.
+[[impact.doc_owners]]
+paths = ["internal/api/**", "web/openapi.json"]
+docs = ["internal/api/AGENTS.md"]
+
+[[impact.doc_owners]]
+paths = ["web/src/**"]
+docs = ["web/AGENTS.md"]
+
+[arch_lint.test_hygiene]
+only_changed = false
+# allow_files = ["internal/example/legacy_test.go"]
+
+[arch_lint.security]
+only_changed = false
+# Toggle a rule individually, for example forbid_default_http_client = false.
+
+[arch_lint.query_keys]
+# scan_dirs defaults to frontend.api_scan_dirs.
+# allow_keys = ["external-cache"]
+
+# Enable and adapt a dictionary rule for your project.
+# [[arch_lint.enum_sync]]
+# name = "action-labels"
+# source_openapi_enum = "ActionInput.kind"
+# target_file = "./web/src/action-labels.ts"
+# target_pattern = '''(?m)^\s*['"]([^'"]+)['"]\s*:'''
+# reason = "Provide a label for every API action."
+
+# [[arch_lint.route_guards]]
+# name = "guard-mutations"
+# files = ["internal/api/*.go"]
+# route_pattern = '''huma\.(?:Post|Put|Patch|Delete)\([^,]+,\s*"([^"]+)"'''
+# require_any = ['''\brequireFresh\s*\(''']
+# allow_routes = ["/api/auth/*"]
+# reason = "Require fresh authentication for mutations."
+
+[ui_policy]
+enabled = true
+include = ["web/src/**/*.tsx", "web/src/**/*.ts"]
+exclude = ["**/*.test.tsx", "**/*.spec.tsx"]
+forbid_packages = ["antd", "@mui/material"]
+forbid_raw_elements = ["select", "dialog"]
+forbid_savebar_with_manual_actions = true
+forbid_button_in_column_def = true
+forbid_delete_in_drawer_footer = true
+# policy_file = "ui-policy.json"
+# standards_dir_env = "PEEK_STANDARDS_DIR"
+# max_violations = 2
+
+[arch_lint.css_cascade]
+enabled = true
+entry_files = ["web/src/index.css"]
+required_layer_order = ["theme", "base", "platform-ui", "components", "utilities"]
+forbid_data_slot_overrides = true
+allow_data_slot_files = ["web/src/styles/overrides.css"]
+
+[[arch_lint.css_cascade.required_layer_imports]]
+package = "@example/ui/styles.css"
+layer = "platform-ui"
