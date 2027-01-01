@@ -1,0 +1,43 @@
+[project]
+name = "peek"
+summary = "Static repository mapping and policy checks."
+
+[codemap]
+include_dirs = ["src"]
+
+[doc_lint]
+include = ["README.md", "AGENTS.md", "docs/**/*.md"]
+max_agents_lines = 80
+
+[arch_lint.file_size]
+max_lines = 600
+strict_ratchet = true
+
+[arch_lint.file_size.allow_max]
+"src/indexer.rs" = 776
+"src/openapidiff.rs" = 1040
+"src/seclint.rs" = 1264
+
+[arch_lint.security]
+forbid_secrets = true
+
+[arch_lint.duplicates]
+min_lines = 25
+similarity = 1.0
+
+[arch_lint.comments]
+forbid_banners = true
+
+# This repository has no frontend or locale dictionaries.
+[ui_policy]
+enabled = false
+
+[arch_lint.css_cascade]
+enabled = false
+
+[i18n_lint]
+enabled = false
+
+[[doctor.tools]]
+name = "git"
+required = true

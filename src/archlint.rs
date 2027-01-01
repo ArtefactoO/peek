@@ -1,0 +1,378 @@
+use crate::config::{ArchLintConfig, CodemapConfig};
+use crate::deps::DepGraph;
+use crate::gitdiff::Changes;
+use crate::report::{self, ReportIssue, Severity};
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::fs;
+use std::path::Path;
+
+mod rules;
+
+#[derive(Debug)]
+pub struct ArchViolation {
+    pub severity: Severity,
+    pub rule: String,
+    pub file: String,
+    pub line: usize,
+    pub detail: String,
+    pub reason: String,
+}
+
+pub fn collect_arch_violations(
+    root: &Path,
+    cfg: &ArchLintConfig,
+    codemap_cfg: &CodemapConfig,
+    deps: &DepGraph,
+    base: Option<&str>,
+    frontend_dirs: &[String],
+) -> Result<Vec<ArchViolation>, String> {
+    let comments_changed = cfg.comments.as_ref().is_some_and(|c| c.only_changed);
+    let comments_base = base.or(cfg
+        .comments
+        .as_ref()
+        .and_then(|c| c.only_changed_base.as_deref()));
+    let sql_changed = cfg.sql_safety.as_ref().is_some_and(|s| s.only_changed);
+    let hygiene_changed = cfg
+        .test_hygiene
+        .as_ref()
+        .is_some_and(|h| h.forbid_fixed_sleep && h.only_changed);
+    let security_changed = cfg.security.as_ref().is_some_and(|s| s.only_changed);
+    let rules_changed = cfg.rules.iter().any(|rule| {
+        rule.only_changed && (rule.forbid_pattern.is_some() || !rule.forbid_imports.is_empty())
+    });
+    let changes = (rules_changed
+        || sql_changed
+        || hygiene_changed
+        || security_changed
+        || (comments_changed && comments_base == base))
+        .then(|| Changes::collect(root, base))
+        .transpose()?;
+    let mut violations = rules::check(root, &cfg.rules, codemap_cfg, deps, changes.as_ref())?;
+
+    // God-file size budget check with per-file ratchet (allow_max)
+    if let Some(fs_cfg) = &cfg.file_size {
+        if fs_cfg.max_lines > 0 {
+            let ignore = crate::gitignore::GitIgnore::for_root(root);
+            let mut seen = std::collections::BTreeSet::new();
+            for inc in &codemap_cfg.include_dirs {
+                let base = root.join(inc);
+                if !base.exists() {
+                    continue;
+                }
+                for entry in crate::sources::walk(root, &base, &ignore).flatten() {
+                    if !entry.file_type().is_file() {
+                        continue;
+                    }
+                    let Ok(rel_path) = entry.path().strip_prefix(root) else {
+                        continue;
+                    };
+                    let rel = rel_path.to_string_lossy().replace('\\', "/");
+                    let Some(ceiling) = file_size_budget(&rel, codemap_cfg, fs_cfg, false) else {
+                        continue;
+                    };
+                    if !seen.insert(rel.clone()) {
+                        continue;
+                    }
+                    let Ok(src) = fs::read_to_string(entry.path()) else {
+                        continue;
+                    };
+                    let lines = src.lines().count();
+                    if lines > ceiling {
+                        violations.push(ArchViolation {
+                            severity: crate::report::Severity::Error,
+                            rule: "file-size".to_string(),
+                            file: rel,
+                            line: lines,
+                            detail: format!(
+                                "{lines} lines exceeds budget {ceiling} (default max_lines: {})",
+                                fs_cfg.max_lines
+                            ),
+                            reason: "split large god-file into focused modules".to_string(),
+                        });
+                    }
+                }
+            }
+            for (file, lines) in crate::ratchet::reductions(root, fs_cfg)? {
+                use crate::ratchet::Reduction;
+                let detail = match lines {
+                    Reduction::UnderBudget(lines) if fs_cfg.strict_ratchet => format!(
+                        "file is now {lines} lines (<= max_lines {}); remove obsolete entry from arch_lint.file_size.allow_max (or run `peek sync --ratchet`)",
+                        fs_cfg.max_lines
+                    ),
+                    Reduction::Delete =>
+                        "stale entry in arch_lint.file_size.allow_max (file removed); run `peek sync --ratchet`".into(),
+                    _ => continue,
+                };
+                violations.push(ArchViolation {
+                    severity: crate::report::Severity::Error,
+                    rule: "file-size-ratchet".into(),
+                    file,
+                    line: 1,
+                    detail,
+                    reason: String::new(),
+                });
+            }
+        }
+    }
+
+    if let Some(c_cfg) = &cfg.comments {
+        let separate = (comments_changed && comments_base != base)
+            .then(|| Changes::collect(root, comments_base))
+            .transpose()?;
+        let selected = separate
+            .as_ref()
+            .or(changes.as_ref())
+            .filter(|_| comments_changed);
+        violations.extend(crate::commentlint::check_comments(
+            root,
+            c_cfg,
+            codemap_cfg,
+            selected,
+        )?);
+    }
+    if let Some(s_cfg) = &cfg.sql_safety {
+        violations.extend(crate::sqlsafety::check(
+            root,
+            s_cfg,
+            codemap_cfg,
+            changes.as_ref().filter(|_| sql_changed),
+        )?);
+    }
+    if let Some(h_cfg) = &cfg.test_hygiene {
+        violations.extend(crate::testhygiene::check(
+            root,
+            codemap_cfg,
+            h_cfg,
+            changes.as_ref().filter(|_| hygiene_changed),
+        )?);
+    }
+    if let Some(s_cfg) = &cfg.security {
+        violations.extend(crate::seclint::check(
+            root,
+            codemap_cfg,
+            s_cfg,
+            changes.as_ref().filter(|_| security_changed),
+        )?);
+    }
+    if let Some(q_cfg) = &cfg.query_keys {
+        violations.extend(crate::querykeys::check(root, q_cfg, frontend_dirs)?);
+    }
+    violations.extend(crate::enumsync::check(root, codemap_cfg, &cfg.enum_sync)?);
+    violations.extend(crate::routeguards::check(
+        root,
+        &codemap_cfg.include_dirs,
+        &cfg.route_guards,
+    )?);
+
+    if cfg.forbid_cycles {
+        for cyc in deps.find_cycles(cfg)? {
+            let edge = cyc.windows(2).find_map(|pair| {
+                deps.file_imports
+                    .iter()
+                    .find(|imp| imp.from_module == pair[0] && imp.target_module == pair[1])
+            });
+            violations.push(ArchViolation {
+                severity: crate::report::Severity::Error,
+                rule: "module-cycle".to_string(),
+                file: edge.map_or_else(String::new, |imp| imp.file.clone()),
+                line: edge.map_or(1, |imp| imp.line),
+                detail: format!("cyclic module dependency: {}", cyc.join(" -> ")),
+                reason: "break circular dependency between modules".to_string(),
+            });
+        }
+    }
+
+    if let Some(e_cfg) = &cfg.env_sync {
+        violations.extend(crate::envsync::check_env_sync(root, e_cfg, codemap_cfg)?);
+    }
+
+    if let Some(d_cfg) = &cfg.duplicates {
+        violations.extend(crate::duplint::check_duplicates(root, d_cfg, codemap_cfg)?);
+    }
+
+    if cfg.css_cascade.enabled {
+        violations.extend(crate::csslint::check(root, &cfg.css_cascade, codemap_cfg));
+    }
+
+    Ok(violations)
+}
+
+pub fn print_ratchet_hints(
+    root: &Path,
+    size: Option<&crate::config::FileSizeConfig>,
+) -> Result<(), String> {
+    if let Some(size) = size {
+        for (file, edit) in crate::ratchet::reductions(root, size)? {
+            if let crate::ratchet::Reduction::Tighten(lines) = edit {
+                let previous = size.allow_max[&file];
+                if previous - lines >= 20 {
+                    let hint = format!("  [arch:file-size-ratchet] {file}: allowance {previous} can be lowered to {lines}; run peek sync --ratchet");
+                    eprintln!("{}", crate::seclint::redact(&hint));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn run_arch_lint(
+    root: &Path,
+    cfg: &ArchLintConfig,
+    codemap_cfg: &CodemapConfig,
+    deps: &DepGraph,
+    base: Option<&str>,
+    frontend_dirs: &[String],
+) -> Result<(), String> {
+    if cfg.rules.is_empty()
+        && !cfg.css_cascade.enabled
+        && cfg.file_size.is_none()
+        && cfg.comments.is_none()
+        && !cfg.forbid_cycles
+        && cfg.env_sync.is_none()
+        && cfg.duplicates.is_none()
+        && cfg.sql_safety.is_none()
+        && cfg.test_hygiene.is_none()
+        && cfg.security.is_none()
+        && cfg.query_keys.is_none()
+        && cfg.enum_sync.is_empty()
+        && cfg.route_guards.is_empty()
+    {
+        println!("arch-lint: no rules configured ✓");
+        return Ok(());
+    }
+
+    let violations = collect_arch_violations(root, cfg, codemap_cfg, deps, base, frontend_dirs)?;
+    let warnings = violations
+        .iter()
+        .filter(|issue| issue.severity == Severity::Warn)
+        .count();
+    let errors = violations.len() - warnings;
+    let warning_suffix = report::warning_suffix(warnings);
+    for violation in violations {
+        let issue = ReportIssue::from(violation);
+        eprintln!("{}", crate::seclint::redact(&issue.text()));
+    }
+    if errors == 0 {
+        let mut extras = Vec::new();
+        if let Some(f) = &cfg.file_size {
+            extras.push(format!("file_size<={}", f.max_lines));
+        }
+        if cfg.comments.is_some() {
+            extras.push("comments".to_string());
+        }
+        if cfg.forbid_cycles {
+            extras.push("no-cycles".to_string());
+        }
+        if cfg.env_sync.is_some() {
+            extras.push("env-sync".to_string());
+        }
+        if let Some(d) = &cfg.duplicates {
+            extras.push(format!("no-dups(>={}L)", d.min_lines));
+        }
+        if cfg.sql_safety.is_some() {
+            extras.push("sql-safety".into());
+        }
+        for (enabled, label) in [
+            (cfg.test_hygiene.is_some(), "test-hygiene"),
+            (cfg.security.is_some(), "security"),
+            (cfg.query_keys.is_some(), "query-keys"),
+            (!cfg.enum_sync.is_empty(), "enum-sync"),
+            (!cfg.route_guards.is_empty(), "route-guards"),
+        ] {
+            if enabled {
+                extras.push(label.into());
+            }
+        }
+        let suffix = if extras.is_empty() {
+            String::new()
+        } else {
+            format!(" + {}", extras.join(" + "))
+        };
+        println!(
+            "arch-lint: {} rule(s){suffix} ok{warning_suffix} ✓",
+            cfg.rules.len()
+        );
+        return Ok(());
+    }
+
+    Err(format!(
+        "arch-lint found {errors} violation(s){warning_suffix}"
+    ))
+}
+
+pub fn file_size_budget(
+    file: &str,
+    codemap: &CodemapConfig,
+    size: &crate::config::FileSizeConfig,
+    include_explicit: bool,
+) -> Option<usize> {
+    let path = Path::new(file);
+    let allowed = size.allow_max.get(file).copied();
+    let scoped = matches!(
+        path.extension().and_then(|ext| ext.to_str()),
+        Some("go" | "ts" | "tsx" | "mts" | "py" | "rs")
+    ) && codemap.include_dirs.iter().any(|dir| {
+        let dir = crate::gitdiff::repo_path(dir);
+        dir == "." || path.starts_with(dir)
+    });
+    if size.max_lines == 0
+        || !(scoped || include_explicit && allowed.is_some())
+        || codemap.excludes(file)
+        || size
+            .exclude_patterns
+            .iter()
+            .any(|pattern| file.contains(pattern))
+    {
+        return None;
+    }
+    Some(allowed.unwrap_or(size.max_lines))
+}
+
+pub fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
+    let mut b = GlobSetBuilder::new();
+    for p in patterns {
+        let g = Glob::new(p).map_err(|e| format!("invalid glob `{p}`: {e}"))?;
+        b.add(g);
+    }
+    b.build().map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_file_size_budget_with_ratchet() {
+        let tmp = std::env::temp_dir().join(format!("peek-size-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src")).unwrap();
+        fs::write(tmp.join("src/ok.go"), "package s\n".repeat(10)).unwrap();
+        fs::write(tmp.join("src/legacy.go"), "package s\n".repeat(25)).unwrap();
+        fs::write(tmp.join("src/god.go"), "package s\n".repeat(20)).unwrap();
+
+        let mut allow_max = std::collections::BTreeMap::new();
+        allow_max.insert("src/legacy.go".to_string(), 25);
+
+        let cfg = ArchLintConfig {
+            rules: vec![],
+            file_size: Some(crate::config::FileSizeConfig {
+                max_lines: 15,
+                strict_ratchet: true,
+                exclude_patterns: vec![],
+                allow_max,
+            }),
+            comments: None,
+            forbid_cycles: false,
+            allow_cycle_modules: vec![],
+            env_sync: None,
+            ..Default::default()
+        };
+        let cm = CodemapConfig {
+            include_dirs: vec!["src".into()],
+            ..Default::default()
+        };
+        let err = run_arch_lint(&tmp, &cfg, &cm, &DepGraph::default(), None, &[]).unwrap_err();
+        assert!(err.contains("1 violation"), "unexpected: {err}");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
