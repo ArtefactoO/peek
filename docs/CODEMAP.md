@@ -7,12 +7,14 @@ Static repository mapping and policy checks.
 
 | Module | Files | Key Exported Symbols / Notes |
 |---|---:|---|
-| `src` | 41 | `AdrEntry` (struct), `AdrIndex` (struct), `AffectedFormat` (enum), `ArchLintConfig` (struct), `ArchRule` (struct), `ArchViolation` (struct), `AuditConfig` (struct), `Changes` (struct), `Check` (struct), `CheckedMap` (struct) (+162) |
+| `src` | 43 | `AdrEntry` (struct), `AdrIndex` (struct), `AffectedFormat` (enum), `ArchLintConfig` (struct), `ArchRule` (struct), `ArchViolation` (struct), `AuditConfig` (struct), `Changes` (struct), `Check` (struct), `CheckedMap` (struct) (+167) |
 | `src/archlint` | 1 | `check` (fn) |
+| `src/audit` | 1 | `modules` (fn) |
 | `src/deps` | 2 | `Import` (struct), `ImportKind` (enum), `RelativeImport` (struct), `Resolver` (struct), `directory_only` (fn), `ignored_asset` (fn), `is_declaration` (fn), `repo_relative` (fn), `targets` (fn) |
 | `src/hook` | 1 | `install` (fn) |
 | `src/onboarding` | 2 | `Attribute` (struct), `HelperConfig` (struct), `attributes` (fn), `infer` (fn) |
 | `src/sources` | 1 | `Literal` (struct) |
+| `src/uipolicy` | 1 | `for_element` (fn), `mark_repeats` (fn) |
 
 ## Module Dependencies
 
@@ -20,6 +22,8 @@ Static repository mapping and policy checks.
 |---|---|
 | `src` | `src/sources` |
 | `src/archlint` | `src`, `src/deps` |
+| `src/audit` | `src` |
 | `src/deps` | `src` |
 | `src/hook` | `src` |
 | `src/onboarding` | `src` |
+| `src/uipolicy` | `src` |

@@ -3,7 +3,7 @@ mod install;
 pub use install::install;
 
 use crate::archlint::collect_arch_violations;
-use crate::codemap::render_codemap;
+use crate::codemap::{legacy_body, legacy_migration_hint, render_codemap};
 use crate::doclint::collect_doc_lint_issues;
 use crate::report::{ReportIssue, Severity};
 use crate::{config, deps, indexer};
@@ -129,7 +129,10 @@ fn collect_stop_issues(
         Err(err) => return Err(format!("failed to read {}: {err}", out_path.display())),
     };
     if existing.as_deref() != Some(&rendered) {
-        if sync_codemap {
+        if let Some(body) = existing.as_deref().and_then(legacy_body) {
+            let hint = legacy_migration_hint(body, Some(&rendered));
+            details.push(format!("[codemap] {out_rel}: {hint}"));
+        } else if sync_codemap {
             if existing
                 .as_deref()
                 .is_some_and(|map| !crate::codemap::is_generated(map))

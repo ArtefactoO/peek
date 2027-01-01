@@ -103,6 +103,7 @@ pub fn check(root: &Path, cfg: &OnboardingConfig) -> Result<Check, String> {
             line,
             detail,
             reason: String::new(),
+            identity: None,
         });
     };
     let mut selectors = BTreeMap::<String, Vec<(String, usize)>>::new();

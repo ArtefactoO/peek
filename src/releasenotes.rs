@@ -62,6 +62,7 @@ pub fn check(
         line,
         detail,
         reason: String::new(),
+        identity: None,
     };
 
     let bytes = match crate::atomicfile::read_project(root, path) {

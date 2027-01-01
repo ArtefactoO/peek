@@ -36,6 +36,8 @@ mod skills;
 mod sources;
 mod sql;
 mod sqlsafety;
+mod status;
+mod summary;
 mod testhygiene;
 mod uipolicy;
 
@@ -152,6 +154,14 @@ enum Commands {
     },
     /// Non-blocking checklist of missing repo hygiene, AGENTS.md coverage, hooks, and CI
     Audit,
+    /// Show local Git changes and project context without running checks
+    Status(status::Options),
+    /// Summarize a saved peek JSON report without running checks
+    Summary {
+        /// Path to a report saved with --format json
+        #[arg(long)]
+        report: PathBuf,
+    },
     /// Show changed modules, downstream blast radius, frontend consumers, and docs to review
     Impact {
         /// Git base ref for diff (e.g. origin/main)
@@ -181,6 +191,9 @@ enum Commands {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    if let Commands::Status(options) = &cli.command {
+        return status::run(cli.config.as_deref(), options);
+    }
     if let Err(err) = run(cli) {
         eprintln!("peek: {}", seclint::redact(&err));
         return ExitCode::FAILURE;
@@ -189,6 +202,10 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
+    if let Commands::Summary { report } = &cli.command {
+        return summary::run(report);
+    }
+
     if let Commands::Init { force } = cli.command {
         let root = std::env::current_dir().map_err(|e| format!("cannot get cwd: {e}"))?;
         init::run_init(&root, force)?;
@@ -262,7 +279,7 @@ fn run(cli: Cli) -> Result<(), String> {
     let cfg = config::load_config(&cfg_path)?;
 
     match cli.command {
-        Commands::Init { .. } => unreachable!(),
+        Commands::Init { .. } | Commands::Status(_) | Commands::Summary { .. } => unreachable!(),
         Commands::Codemap { check, output } => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
             let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
