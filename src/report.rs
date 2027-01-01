@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     #[default]
@@ -47,6 +47,24 @@ pub struct ReportIssue {
     pub line: usize,
     pub detail: String,
     pub reason: String,
+    #[serde(flatten)]
+    pub identity: Option<FindingId>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FindingId {
+    pub id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ambiguous: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct JsonReport<I> {
+    pub ok: bool,
+    pub count: usize,
+    pub warnings: usize,
+    pub issues: I,
+    pub statuses: Vec<String>,
 }
 
 impl From<crate::archlint::ArchViolation> for ReportIssue {
@@ -59,6 +77,7 @@ impl From<crate::archlint::ArchViolation> for ReportIssue {
             line: issue.line,
             detail: issue.detail,
             reason: issue.reason,
+            identity: None,
         }
     }
 }
@@ -188,12 +207,15 @@ fn render(format: Format, issues: &[ReportIssue], statuses: &[String]) -> Result
         }
         Format::Json => {
             let warnings = warning_count(issues);
-            output = json(&serde_json::json!({
-                "ok": issues.len() == warnings,
-                "count": issues.len(),
-                "warnings": warnings,
-                "issues": issues,
-                "statuses": statuses.iter().map(|status| crate::seclint::redact(status)).collect::<Vec<_>>()
+            output = json(&serde_json::json!(JsonReport {
+                ok: issues.len() == warnings,
+                count: issues.len(),
+                warnings,
+                issues,
+                statuses: statuses
+                    .iter()
+                    .map(|status| crate::seclint::redact(status).into_owned())
+                    .collect(),
             }))?;
         }
         Format::Github => {
@@ -219,16 +241,24 @@ fn render(format: Format, issues: &[ReportIssue], statuses: &[String]) -> Result
             let mut fingerprints = std::collections::BTreeMap::new();
             let entries: Vec<_> = issues.iter().map(|issue| {
                 let name = format!("peek/{}/{}", issue.source, issue.rule);
-                let mut key = format!("{name}|{}|{}|{}", issue.file, issue.line, issue.detail);
-                let count = fingerprints.entry(key.clone()).or_insert(0);
-                if *count > 0 {
-                    key.push_str(&format!("|{count}"));
-                }
-                *count += 1;
+                let fingerprint = issue.identity.as_ref().map_or_else(|| {
+                    let mut key = format!("{name}|{}|{}|{}", issue.file, issue.line, issue.detail);
+                    let count = fingerprints.entry(key.clone()).or_insert(0);
+                    if *count > 0 {
+                        key.push_str(&format!("|{count}"));
+                    }
+                    *count += 1;
+                    fingerprint(&key)
+                }, |identity| identity.id.clone());
+                let ambiguity = if issue.identity.as_ref().is_some_and(|identity| identity.ambiguous) {
+                    " (ambiguous identity)"
+                } else {
+                    ""
+                };
                 serde_json::json!({
-                    "description": format!("[{}:{}] {}", issue.source, issue.rule, issue.message()),
+                    "description": format!("[{}:{}] {}{ambiguity}", issue.source, issue.rule, issue.message()),
                     "check_name": name,
-                    "fingerprint": fingerprint(&key),
+                    "fingerprint": fingerprint,
                     "severity": if issue.severity == Severity::Warn { "minor" } else { "major" },
                     "location": { "path": issue.file, "lines": { "begin": issue.line.max(1) } }
                 })
@@ -257,7 +287,7 @@ fn escape(value: &str, property: bool) -> String {
     }
 }
 
-fn fingerprint(value: &str) -> String {
+pub fn fingerprint(value: &str) -> String {
     let hash = value.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     });
@@ -278,6 +308,7 @@ mod tests {
             line: 0,
             detail: "detail%\r\n,:".into(),
             reason: "reason".into(),
+            identity: None,
         };
         let render = |format| super::render(format, std::slice::from_ref(&issue), &[]).unwrap();
         assert_eq!(render(Format::Github), "::error file=a%25%2C%3A%0D%0Ab.ts,line=1,title=arch%3Arule%3A%2C%0A::detail%25%0D%0A,: (reason)\n");

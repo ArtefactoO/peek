@@ -1055,3 +1055,9 @@ mod v058_onboarding;
 
 #[path = "v060/policies.rs"]
 mod policies_v060;
+
+#[path = "status/cases.rs"]
+mod status;
+
+#[path = "findings/cases.rs"]
+mod findings;

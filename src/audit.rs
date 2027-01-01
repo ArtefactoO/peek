@@ -6,6 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
+mod package_scripts;
+
 pub fn run_audit(
     root: &Path,
     cfg: &Config,
@@ -62,10 +64,15 @@ pub fn run_audit(
     });
     let (generated, hint) = match map {
         Ok(map) if crate::codemap::is_generated(&map) => (true, String::new()),
-        Ok(_) => (
-            false,
-            "existing map lacks the peek marker; run `peek codemap` to replace it".into(),
-        ),
+        Ok(map) => {
+            let hint = if let Some(body) = crate::codemap::legacy_body(&map) {
+                let rendered = crate::codemap::render_codemap(root, cfg, index, deps).ok();
+                crate::codemap::legacy_migration_hint(body, rendered.as_deref())
+            } else {
+                "existing map lacks the peek marker; run `peek codemap` to replace it".into()
+            };
+            (false, hint)
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => (false, "run `peek sync`".into()),
         Err(err) => (false, format!("cannot read {}: {err}", cfg.codemap.output)),
     };
@@ -191,6 +198,7 @@ pub fn run_audit(
         let path = crate::deps::normalize_path(path);
         allowed.insert(crate::gitdiff::normalized_path(&path.to_string_lossy()));
     }
+    let script_modules = package_scripts::modules(root, cfg, index);
     let mut orphan_modules = Vec::new();
     for (dir, module) in &index.modules {
         let is_entrypoint = module.is_entrypoint
@@ -207,7 +215,7 @@ pub fn run_audit(
             || dir.ends_with("/routes")
             || dir.ends_with("/pages")
             || dir.ends_with("/app");
-        if is_entrypoint || allowed.contains(dir) {
+        if is_entrypoint || allowed.contains(dir) || script_modules.contains(dir) {
             continue;
         }
         let has_incoming = deps.reverse_deps.get(dir).is_some_and(|s| !s.is_empty());
@@ -217,7 +225,7 @@ pub fn run_audit(
     }
     check(
         orphan_modules.is_empty(),
-        "No orphan modules (every non-entrypoint module is imported)",
+        "No orphan modules (imports, entrypoints and explicit allowances accounted for)",
         &format!(
             "review potentially unused modules: {}",
             orphan_modules.join(", ")

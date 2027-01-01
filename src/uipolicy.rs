@@ -1,3 +1,5 @@
+mod identity;
+
 use crate::config::CodemapConfig;
 use crate::report::{ReportIssue, Severity};
 use crate::sources::{children, descendants, Source};
@@ -108,14 +110,18 @@ pub fn check(
             Source::parse(&file, &text).ok_or_else(|| format!("cannot parse UI source {file}"))?;
         inspect(&source, &text, &rules, |node, rule, detail| {
             if !source.policy_escape(&text, node.start_byte(), "ui-ok:") {
-                issues.push(crate::policy::issue(
+                let mut issue = crate::policy::issue(
                     "ui-policy",
                     cfg.severity,
                     rule,
                     &file,
                     source.line(node.start_byte()),
                     detail,
-                ));
+                );
+                if rule == identity::RULE {
+                    issue.identity = Some(identity::for_element(&file, node, &text));
+                }
+                issues.push(issue);
             }
         });
     }
@@ -133,6 +139,7 @@ pub fn check(
         }
         None => format!("ui-policy: {count} violation(s)"),
     };
+    identity::mark_repeats(&mut issues);
     Ok((Some(status), issues))
 }
 
@@ -164,11 +171,7 @@ fn inspect<'a>(
             continue;
         };
         if rules.forbid_raw_elements.iter().any(|raw| raw == name) {
-            emit(
-                node,
-                "forbid-raw-elements",
-                format!("raw JSX element <{name}>"),
-            );
+            emit(node, identity::RULE, format!("raw JSX element <{name}>"));
         }
         let button = component(name, "Button") || name == "button";
         let words = if button {
@@ -225,6 +228,17 @@ fn literal<'a>(node: Node<'_>, text: &'a str) -> Option<&'a str> {
     }
 }
 
+fn static_template<'a>(node: Node<'_>, text: &'a str) -> Option<&'a str> {
+    if node.kind() == "template_string"
+        && !children(node)
+            .iter()
+            .any(|child| child.kind() == "template_substitution")
+    {
+        return raw(node, text).strip_prefix('`')?.strip_suffix('`');
+    }
+    None
+}
+
 fn import_path<'a>(node: Node<'_>, text: &'a str) -> Option<&'a str> {
     match node.kind() {
         "import_statement" | "export_statement" => {
@@ -237,14 +251,7 @@ fn import_path<'a>(node: Node<'_>, text: &'a str) -> Option<&'a str> {
             ) =>
         {
             let argument = *children(node.child_by_field_name("arguments")?).first()?;
-            if argument.kind() == "template_string"
-                && !children(argument)
-                    .iter()
-                    .any(|child| child.kind() == "template_substitution")
-            {
-                return raw(argument, text).strip_prefix('`')?.strip_suffix('`');
-            }
-            literal(argument, text)
+            static_template(argument, text).or_else(|| literal(argument, text))
         }
         _ => None,
     }
@@ -274,6 +281,15 @@ fn component(name: &str, target: &str) -> bool {
 }
 
 fn attribute<'a>(node: Node<'_>, text: &'a str, key: &str) -> Option<&'a str> {
+    attribute_with(node, text, key, literal)
+}
+
+fn attribute_with<'a, T>(
+    node: Node<'_>,
+    text: &'a str,
+    key: &str,
+    read: impl Fn(Node<'_>, &'a str) -> Option<T>,
+) -> Option<T> {
     children(node).into_iter().find_map(|attr| {
         if attr.kind() != "jsx_attribute" {
             return None;
@@ -283,7 +299,7 @@ fn attribute<'a>(node: Node<'_>, text: &'a str, key: &str) -> Option<&'a str> {
             return None;
         };
         (raw(*name, text) == key)
-            .then(|| literal(*value, text))
+            .then(|| read(*value, text))
             .flatten()
     })
 }

@@ -49,6 +49,7 @@ pub fn issue(
         line,
         detail,
         reason: String::new(),
+        identity: None,
     }
 }
 
