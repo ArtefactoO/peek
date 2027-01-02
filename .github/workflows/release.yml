@@ -210,11 +210,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           repo="repos/$GITHUB_REPOSITORY"
-          latest_tag=$(gh api "$repo/releases/latest" --jq .tag_name)
-          if [ "$latest_tag" != "$GITHUB_REF_NAME" ]; then
-            echo "GitHub's latest release is $latest_tag, skipping $GITHUB_REF_NAME"
-            exit 0
-          fi
+          # GitHub can still return the previous release just after publication.
+          for attempt in {1..7}; do
+            latest=$(gh api "$repo/releases/latest" --jq '.tag_name // error("missing latest release tag")')
+            if [[ "$latest" == "$GITHUB_REF_NAME" ]]; then break; fi
+            if [[ "$latest" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+              [[ "$(printf '%s\n' "$latest" "$GITHUB_REF_NAME" | sort -V | tail -1)" == "$latest" ]]; then
+              echo "Newer release $latest already published, skipping $GITHUB_REF_NAME"
+              exit 0
+            fi
+            if (( attempt == 7 )); then
+              echo "Expected $GITHUB_REF_NAME, GitHub still reports $latest" >&2
+              exit 1
+            fi
+            sleep 5
+          done
 
           current_sha=$(gh api "$repo/git/matching-refs/tags/latest" \
             --jq '.[] | select(.ref == "refs/tags/latest") | .object.sha')
