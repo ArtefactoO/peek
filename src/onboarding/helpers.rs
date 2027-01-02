@@ -132,7 +132,7 @@ mod tests {
           step(`dynamic-${id}`);
           step(("st\x61tic"));
         "#;
-        let tree = parse(text, false).unwrap();
+        let tree = parse(text, false, None).unwrap();
         let mut inferred = Vec::new();
         for call in descendants(tree.root_node()).filter(|node| node.kind() == "call_expression") {
             infer(call, text, std::slice::from_ref(&config), &mut inferred);

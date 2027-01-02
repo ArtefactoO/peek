@@ -5,7 +5,6 @@ use crate::sources::{self, arguments, closing, extension, Source};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::ops::Range;
 use std::path::Path;
 
@@ -704,7 +703,7 @@ fn rust_test_attribute(node: tree_sitter::Node<'_>, code: &str) -> bool {
     )
 }
 
-fn rust_test_module(root: &Path, file: &str) -> bool {
+fn rust_test_module(scan: &crate::scan::Scan<'_>, file: &str) -> bool {
     // Look up the conventional external tests module without classifying a
     // production module solely by its filename.
     let path = Path::new(file);
@@ -722,10 +721,10 @@ fn rust_test_module(root: &Path, file: &str) -> bool {
     ];
     let mut test_only = false;
     for parent in parents {
-        let Ok(raw) = fs::read_to_string(root.join(&parent)) else {
+        let Ok(raw) = scan.read(&scan.root.join(&parent)) else {
             continue;
         };
-        let Some(source) = Source::parse(&parent.to_string_lossy(), &raw) else {
+        let Some(source) = raw.source(extension(&parent.to_string_lossy())) else {
             continue;
         };
         let code = &source.uncommented;
@@ -871,23 +870,20 @@ fn go_package<'a>(root: tree_sitter::Node<'_>, text: &'a str) -> Option<&'a str>
     Some(&text[name.byte_range()])
 }
 
-fn go_package_constants(root: &Path, files: &[&str]) -> BTreeMap<String, BTreeSet<String>> {
+fn go_package_constants(
+    scan: &crate::scan::Scan<'_>,
+    files: &[&str],
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut constants = BTreeMap::<_, BTreeSet<_>>::new();
-    let mut parser = tree_sitter::Parser::new();
-    if parser
-        .set_language(&tree_sitter_go::LANGUAGE.into())
-        .is_err()
-    {
-        return constants;
-    }
     for file in files {
-        let Ok(text) = fs::read_to_string(root.join(file)) else {
+        let Ok(current) = scan.read(&scan.root.join(file)) else {
             continue;
         };
-        let Some(tree) = parser.parse(&text, None) else {
+        let Ok(Some(tree)) = current.tree(tree_sitter_go::LANGUAGE.into()) else {
             continue;
         };
-        let Some(package) = go_package(tree.root_node(), &text) else {
+        let text = current.text.as_str();
+        let Some(package) = go_package(tree.root_node(), text) else {
             continue;
         };
         let names = constants.entry(package.to_owned()).or_default();
@@ -910,7 +906,7 @@ fn go_package_constants(root: &Path, files: &[&str]) -> BTreeMap<String, BTreeSe
 }
 
 pub fn check(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     codemap: &CodemapConfig,
     cfg: &Config,
     changes: Option<&Changes>,
@@ -918,7 +914,7 @@ pub fn check(
     let allowed = build_globset(&cfg.allow_files)?;
     let rule_sets = ["go", "js", "py", "rs"].map(|lang| rules(cfg, lang));
     let mut violations = Vec::new();
-    let code = sources::files(root, &codemap.include_dirs);
+    let code = scan.files(&codemap.include_dirs);
     let mut go_files = BTreeMap::<_, Vec<_>>::new();
     if cfg.forbid_sql_concat {
         for file in code
@@ -935,7 +931,7 @@ pub fn check(
     let mut files = code.clone();
     if cfg.forbid_secrets {
         files.extend(
-            sources::files(root, &[".".into()])
+            scan.files(&[".".into()])
                 .into_iter()
                 .filter(|file| secret_config(file)),
         );
@@ -965,19 +961,21 @@ pub fn check(
         if !scan_secrets && (!scan_code || rules.is_empty() && !scan_infra) {
             continue;
         }
-        let bytes = fs::read(root.join(&file)).map_err(|e| format!("cannot read {file}: {e}"))?;
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
+        let current = match scan.read(&scan.root.join(&file)) {
+            Ok(current) => current,
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(err) => return Err(format!("cannot read {file}: {err}")),
         };
-        if bytes.contains(&0) {
+        let text = current.text.as_str();
+        if text.as_bytes().contains(&0) {
             continue;
         }
         let source = if scan_code {
-            Source::parse(&file, text)
+            current.source(extension(&file))
         } else {
             None
         };
-        let excluded = if extension(&file) == "rs" && rust_test_module(root, &file) {
+        let excluded = if extension(&file) == "rs" && rust_test_module(scan, &file) {
             std::iter::once(0..text.len()).collect()
         } else if extension(&file) == "rs" {
             source.as_ref().map_or_else(Vec::new, rust_test_ranges)
@@ -1012,7 +1010,7 @@ pub fn check(
             let dir = crate::deps::module_dir(&file);
             let packages = go_constants
                 .entry(dir.to_owned())
-                .or_insert_with(|| go_package_constants(root, &go_files[dir]));
+                .or_insert_with(|| go_package_constants(scan, &go_files[dir]));
             go_package(source.tree.root_node(), text).and_then(|package| packages.get(package))
         } else {
             None

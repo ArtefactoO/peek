@@ -1,3 +1,4 @@
+use crate::scan::{Scan as ProjectScan, ScannedFile};
 mod helpers;
 mod html;
 
@@ -13,7 +14,7 @@ use std::fs;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Tree};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -77,14 +78,14 @@ impl OnboardingConfig {
     }
 }
 
-pub fn check(root: &Path, cfg: &OnboardingConfig) -> Result<Check, String> {
+pub fn check(project: &ProjectScan<'_>, cfg: &OnboardingConfig) -> Result<Check, String> {
     let mut result = Check::default();
     if !cfg.enabled {
         return Ok(result);
     }
-    let root = &root.canonicalize().map_err(|err| err.to_string())?;
-    let configs = expand_files(root, &cfg.config_paths)?;
-    let messages = expand_files(root, &cfg.message_paths)?;
+    let root = &project.root.canonicalize().map_err(|err| err.to_string())?;
+    let configs = expand_files(project, root, &cfg.config_paths)?;
+    let messages = expand_files(project, root, &cfg.message_paths)?;
     let terms = cfg
         .forbid_terms
         .iter()
@@ -108,15 +109,18 @@ pub fn check(root: &Path, cfg: &OnboardingConfig) -> Result<Check, String> {
     };
     let mut selectors = BTreeMap::<String, Vec<(String, usize)>>::new();
     for file in configs.union(&messages) {
-        let text = read(root, file)?;
-        let lines = sources::line_starts(&text);
+        let current = project
+            .safe_read(file)
+            .map_err(|err| format!("onboarding_tours: cannot read {file}: {err}"))?;
+        let text = current.text.as_str();
+        let lines = sources::line_starts(text);
         let is_config = configs.contains(file);
         let helpers = if is_config {
             cfg.helpers.as_slice()
         } else {
             &[]
         };
-        let collected = scan(file, &text, helpers)?;
+        let collected = scan(file, text, helpers, Some(&current))?;
         for (id, byte) in collected.inferred {
             let line = lines.partition_point(|start| *start <= byte);
             selectors.entry(id).or_default().push((file.clone(), line));
@@ -167,15 +171,18 @@ pub fn check(root: &Path, cfg: &OnboardingConfig) -> Result<Check, String> {
         .iter()
         .map(|dir| directory(root, Path::new(dir)))
         .collect::<Result<Vec<_>, _>>()?;
-    let files = sources::files(root, &roots);
+    let files = project.files(&roots);
     let mut declared = BTreeSet::new();
     let mut prefixes = BTreeSet::new();
     for file in files
         .iter()
         .filter(|file| is_ui_source(file) && !crate::impact::is_test_path(file))
     {
-        let text = read(root, file)?;
-        for (id, line, dynamic) in targets(file, &text, &cfg.prop_names)? {
+        let current = project
+            .safe_read(file)
+            .map_err(|err| format!("onboarding_tours: cannot read {file}: {err}"))?;
+        let text = current.text.as_str();
+        for (id, line, dynamic) in targets_with_tree(file, text, &cfg.prop_names, Some(&current))? {
             if dynamic {
                 prefixes.insert(id.into_owned());
             } else {
@@ -220,13 +227,6 @@ pub fn check(root: &Path, cfg: &OnboardingConfig) -> Result<Check, String> {
     Ok(result)
 }
 
-fn read(root: &Path, file: &str) -> Result<String, String> {
-    crate::atomicfile::read_project(root, Path::new(file))
-        .map_err(|err| err.to_string())
-        .and_then(|bytes| String::from_utf8(bytes).map_err(|err| err.to_string()))
-        .map_err(|err| format!("onboarding_tours: cannot read {file}: {err}"))
-}
-
 fn relative(root: &Path, path: &Path) -> Result<String, String> {
     let canonical = path
         .canonicalize()
@@ -253,7 +253,11 @@ fn directory(root: &Path, dir: &Path) -> Result<String, String> {
     relative(root, &path)
 }
 
-fn expand_files(root: &Path, patterns: &[String]) -> Result<BTreeSet<String>, String> {
+fn expand_files(
+    project: &ProjectScan<'_>,
+    root: &Path,
+    patterns: &[String],
+) -> Result<BTreeSet<String>, String> {
     let mut files = BTreeSet::new();
     let mut scans = BTreeMap::new();
     for pattern in patterns {
@@ -279,7 +283,7 @@ fn expand_files(root: &Path, patterns: &[String]) -> Result<BTreeSet<String>, St
         let glob = crate::archlint::build_globset(&[suffix.to_string_lossy().into_owned()])?;
         let candidates = scans
             .entry(dir.clone())
-            .or_insert_with(|| sources::files(root, std::slice::from_ref(&dir)));
+            .or_insert_with(|| project.files(std::slice::from_ref(&dir)));
         let mut matched = false;
         for file in candidates.iter() {
             let name = Path::new(file)
@@ -306,19 +310,23 @@ pub fn is_ui_source(file: &str) -> bool {
     )
 }
 
-fn parse(text: &str, jsx: bool) -> Result<Tree, String> {
+fn parse(
+    text: &str,
+    jsx: bool,
+    current: Option<&ScannedFile>,
+) -> Result<std::rc::Rc<Tree>, String> {
     let language = if jsx {
         tree_sitter_typescript::LANGUAGE_TSX
     } else {
         tree_sitter_typescript::LANGUAGE_TYPESCRIPT
     };
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language.into())
-        .map_err(|err| err.to_string())?;
-    parser
-        .parse(text, None)
-        .ok_or_else(|| "onboarding_tours: parsing failed".into())
+    let grammar = language.into();
+    match current {
+        Some(file) => file.tree(grammar),
+        None => sources::parse_tree(grammar, text),
+    }
+    .map_err(|err| err.to_string())?
+    .ok_or_else(|| "onboarding_tours: parsing failed".into())
 }
 
 fn inner(node: Node<'_>, text: &str) -> Option<Range<usize>> {
@@ -335,7 +343,12 @@ struct Scan<'a> {
     inferred: Vec<(String, usize)>,
 }
 
-fn scan<'a>(file: &str, text: &'a str, helpers: &[HelperConfig]) -> Result<Scan<'a>, String> {
+fn scan<'a>(
+    file: &str,
+    text: &'a str,
+    helpers: &[HelperConfig],
+    current: Option<&ScannedFile>,
+) -> Result<Scan<'a>, String> {
     let mut collected = Scan::default();
     match sources::extension(file) {
         "json" => {
@@ -364,7 +377,11 @@ fn scan<'a>(file: &str, text: &'a str, helpers: &[HelperConfig]) -> Result<Scan<
         }
         _ => {}
     }
-    let tree = parse(text, !matches!(sources::extension(file), "ts" | "mts"))?;
+    let tree = parse(
+        text,
+        !matches!(sources::extension(file), "ts" | "mts"),
+        current,
+    )?;
     for node in descendants(tree.root_node()) {
         if !helpers.is_empty() && node.kind() == "call_expression" {
             helpers::infer(node, text, helpers, &mut collected.inferred);
@@ -411,7 +428,7 @@ pub fn has_selectors(file: &str, text: &str) -> Result<bool, String> {
     Ok(
         (text.contains("data-tour")
             || (sources::extension(file) == "json" && text.contains(r"\u")))
-            && scan(file, text, &[])?
+            && scan(file, text, &[], None)?
                 .literals
                 .into_iter()
                 .any(|literal| SELECTOR.is_match(&literal.value)),
@@ -421,6 +438,15 @@ pub fn has_selectors(file: &str, text: &str) -> Result<bool, String> {
 type Target<'a> = (Cow<'a, str>, usize, bool);
 
 pub fn targets<'a>(file: &str, text: &'a str, props: &[String]) -> Result<Vec<Target<'a>>, String> {
+    targets_with_tree(file, text, props, None)
+}
+
+fn targets_with_tree<'a>(
+    file: &str,
+    text: &'a str,
+    props: &[String],
+    current: Option<&ScannedFile>,
+) -> Result<Vec<Target<'a>>, String> {
     if sources::extension(file) == "html" {
         let lines = sources::line_starts(text);
         return Ok(html::attributes(text)
@@ -444,7 +470,7 @@ pub fn targets<'a>(file: &str, text: &'a str, props: &[String]) -> Result<Vec<Ta
     if !text.contains("data-tour") && props.is_empty() {
         return Ok(Vec::new());
     }
-    let tree = parse(text, true)?;
+    let tree = parse(text, true, current)?;
     let mut found = Vec::new();
     for attribute in descendants(tree.root_node()).filter(|node| node.kind() == "jsx_attribute") {
         let parts = children(attribute);

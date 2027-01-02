@@ -1,5 +1,6 @@
 use crate::config::{CodemapConfig, FrontendConfig};
 use crate::indexer::RepoIndex;
+use crate::scan::Scan;
 use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -21,7 +22,7 @@ pub struct FrontendSummary {
 }
 
 pub fn extract_frontend(
-    root: &Path,
+    scan: &Scan<'_>,
     cfg: &FrontendConfig,
     codemap_cfg: &CodemapConfig,
     index: &RepoIndex,
@@ -29,7 +30,7 @@ pub fn extract_frontend(
     let mut out = FrontendSummary::default();
 
     if let Some(rf) = &cfg.routes_file {
-        out.routes = extract_react_routes(root, rf)?;
+        out.routes = extract_react_routes(scan, rf)?;
     }
 
     for pf in &cfg.primitives_files {
@@ -47,23 +48,25 @@ pub fn extract_frontend(
     }
 
     if !cfg.token_files.is_empty() {
-        out.token_groups = extract_css_tokens(root, &cfg.token_files)?;
+        out.token_groups = extract_css_tokens(scan.root, &cfg.token_files)?;
     }
 
     if !cfg.api_scan_dirs.is_empty() {
-        out.api_consumers = extract_api_consumers(root, &cfg.api_scan_dirs, codemap_cfg)?;
+        out.api_consumers = extract_api_consumers(scan, &cfg.api_scan_dirs, codemap_cfg)?;
     }
 
     Ok(out)
 }
 
-fn extract_react_routes(root: &Path, routes_file: &str) -> Result<Vec<FrontendRoute>, String> {
+fn extract_react_routes(scan: &Scan<'_>, routes_file: &str) -> Result<Vec<FrontendRoute>, String> {
+    let root = scan.root;
     let path = root.join(routes_file);
     if !path.is_file() {
         return Ok(Vec::new());
     }
-    let src =
-        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let current = scan
+        .read(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let parent = path.parent().unwrap_or(root);
 
     // Map component identifier -> relative source path from lazy(() => import('...')) or static imports
@@ -75,13 +78,14 @@ fn extract_react_routes(root: &Path, routes_file: &str) -> Result<Vec<FrontendRo
         Regex::new(r#"import\s+(?:\{([^}]+)\}|([A-Z][A-Za-z0-9_]*))\s+from\s+['"]([^'"]+)['"]"#)
             .map_err(|e| e.to_string())?;
 
+    let src = current.text.as_str();
     let mut comp_to_file: BTreeMap<String, String> = BTreeMap::new();
-    for cap in lazy_re.captures_iter(&src) {
+    for cap in lazy_re.captures_iter(src) {
         if let Some(resolved) = resolve_ts_file(root, parent, &cap[2]) {
             comp_to_file.insert(cap[1].to_string(), resolved);
         }
     }
-    for cap in static_re.captures_iter(&src) {
+    for cap in static_re.captures_iter(src) {
         if let Some(resolved) = resolve_ts_file(root, parent, &cap[3]) {
             if let Some(named) = cap.get(1) {
                 for item in named.as_str().split(',') {
@@ -101,7 +105,7 @@ fn extract_react_routes(root: &Path, routes_file: &str) -> Result<Vec<FrontendRo
             .map_err(|e| e.to_string())?;
 
     let mut routes = Vec::new();
-    for cap in route_re.captures_iter(&src) {
+    for cap in route_re.captures_iter(src) {
         let route_path = cap[1].to_string();
         let comp = cap[2].to_string();
         if route_path == "*" {
@@ -201,24 +205,17 @@ fn classify_css_token(tok: &str) -> &'static str {
 }
 
 pub fn extract_api_consumers(
-    root: &Path,
+    scan: &Scan<'_>,
     api_scan_dirs: &[String],
     codemap: &crate::config::CodemapConfig,
 ) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
-    let ignore = crate::gitignore::GitIgnore::for_root(root);
+    let root = scan.root;
     let api_re = Regex::new(r#"['"](/api/[a-zA-Z0-9_{}/-]+)['"]"#).map_err(|e| e.to_string())?;
     let mut by_group: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
     for dir in api_scan_dirs {
         let base = root.join(dir);
-        if !base.exists() {
-            continue;
-        }
-        for entry in crate::sources::walk(root, &base, &ignore).flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
+        for path in scan.paths(&base) {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if !matches!(ext, "ts" | "tsx" | "mts") {
                 continue;
@@ -230,10 +227,10 @@ pub fn extract_api_consumers(
             if codemap.excludes(&rel) {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(path) else {
+            let Ok(src) = scan.read(&path) else {
                 continue;
             };
-            for cap in api_re.captures_iter(&src) {
+            for cap in api_re.captures_iter(&src.text) {
                 let route = &cap[1];
                 let segs: Vec<&str> = route.split('/').filter(|s| !s.is_empty()).collect();
                 let group = match segs.as_slice() {

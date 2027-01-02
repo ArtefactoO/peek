@@ -322,7 +322,11 @@ pub fn run_impact(
     });
     let mut frontend_consumers = BTreeSet::new();
     if api_touched && !cfg.frontend.api_scan_dirs.is_empty() {
-        let by_group = extract_api_consumers(root, &cfg.frontend.api_scan_dirs, &cfg.codemap)?;
+        let by_group = extract_api_consumers(
+            &crate::scan::Scan::new(root),
+            &cfg.frontend.api_scan_dirs,
+            &cfg.codemap,
+        )?;
         for files in by_group.values() {
             for f in files {
                 frontend_consumers.insert(f.clone());

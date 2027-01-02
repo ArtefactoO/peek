@@ -11,7 +11,7 @@ pub enum Reduction {
 }
 
 pub fn reductions(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     cfg: &FileSizeConfig,
 ) -> Result<BTreeMap<String, Reduction>, String> {
     let mut edits = BTreeMap::new();
@@ -19,10 +19,10 @@ pub fn reductions(
         return Ok(edits);
     }
     for (file, &limit) in &cfg.allow_max {
-        let path = root.join(file);
-        match fs::read_to_string(&path) {
+        let path = scan.root.join(file);
+        match scan.read(&path) {
             Ok(src) => {
-                let lines = src.lines().count();
+                let lines = src.text.lines().count();
                 if lines <= cfg.max_lines {
                     edits.insert(file.clone(), Reduction::UnderBudget(lines));
                 } else if lines < limit {
@@ -39,7 +39,7 @@ pub fn reductions(
 }
 
 pub fn run(
-    root: &Path,
+    scan: &mut crate::scan::Scan<'_>,
     config_path: &Path,
     cfg: &Config,
     check: bool,
@@ -51,7 +51,7 @@ pub fn run(
         }
         return Ok(());
     };
-    let edits: BTreeMap<_, _> = reductions(root, size)?
+    let edits: BTreeMap<_, _> = reductions(scan, size)?
         .into_iter()
         .map(|(file, reduction)| {
             (
@@ -92,12 +92,14 @@ pub fn run(
     }
     let rewritten = rewrite(&raw, &edits)?;
     crate::atomicfile::write_project(
-        root,
+        scan.root,
         config_path,
         rewritten.as_bytes(),
         crate::atomicfile::WriteMode::IfMatches(raw.as_bytes()),
     )
-    .map_err(|e| format!("cannot write {}: {e}", config_path.display()))
+    .map_err(|e| format!("cannot write {}: {e}", config_path.display()))?;
+    scan.refresh_after_write();
+    Ok(())
 }
 
 #[derive(Deserialize)]

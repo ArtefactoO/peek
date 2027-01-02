@@ -1,11 +1,10 @@
 use crate::archlint::ArchViolation;
 use crate::config::{CodemapConfig, EnvSyncConfig};
 use crate::extractors::extract_env_vars;
+use crate::scan::Scan;
 use globset::{Glob, GlobSetBuilder};
 use regex::Regex;
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
 
 const BUILTIN_IGNORE_ENVS: &[&str] = &[
     "PATH",
@@ -32,10 +31,11 @@ const BUILTIN_IGNORE_ENVS: &[&str] = &[
 ];
 
 pub fn check_env_sync(
-    root: &Path,
+    scan: &Scan<'_>,
     cfg: &EnvSyncConfig,
     codemap_cfg: &CodemapConfig,
 ) -> Result<Vec<ArchViolation>, String> {
+    let root = scan.root;
     let env_file = cfg
         .env_file
         .as_deref()
@@ -81,20 +81,12 @@ pub fn check_env_sync(
             .map_err(|e| e.to_string())?,
     ];
 
-    let ignore = crate::gitignore::GitIgnore::for_root(root);
     let mut reported: BTreeSet<(String, String)> = BTreeSet::new();
     let mut violations = Vec::new();
 
     for inc in &codemap_cfg.include_dirs {
         let base = root.join(inc);
-        if !base.exists() {
-            continue;
-        }
-        for entry in crate::sources::walk(root, &base, &ignore).flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
+        for path in scan.paths(&base) {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             if !matches!(ext, "go" | "ts" | "tsx" | "mts" | "py" | "rs") {
                 continue;
@@ -106,10 +98,10 @@ pub fn check_env_sync(
             if codemap_cfg.excludes(&rel) || allow_set.is_match(&rel) {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(path) else {
+            let Ok(src) = scan.read(&path) else {
                 continue;
             };
-            for (idx, line) in src.lines().enumerate() {
+            for (idx, line) in src.text.lines().enumerate() {
                 if line.contains("arch-ok") || line.contains("env-ok") {
                     continue;
                 }
@@ -143,6 +135,7 @@ pub fn check_env_sync(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn flags_undocumented_env_vars() {
@@ -162,7 +155,7 @@ mod tests {
             ..Default::default()
         };
         let cfg = EnvSyncConfig::default();
-        let v = check_env_sync(&tmp, &cfg, &cm).unwrap();
+        let v = check_env_sync(&Scan::new(&tmp), &cfg, &cm).unwrap();
         assert_eq!(v.len(), 1);
         assert!(v[0].detail.contains("SECRET_TOKEN"));
         let _ = fs::remove_dir_all(&tmp);

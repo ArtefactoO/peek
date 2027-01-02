@@ -89,15 +89,20 @@ pub fn project_path(root: &Path, path: &Path) -> io::Result<PathBuf> {
 }
 
 pub fn write_report(path: &Path, contents: &[u8]) -> io::Result<()> {
+    let path = report_path(path)?;
+    replace_entry(&path, WriteMode::Unconditional, |file| {
+        file.write_all(contents)
+    })
+}
+
+pub(super) fn report_path(path: &Path) -> io::Result<PathBuf> {
     let path = if path.is_absolute() {
         path.to_owned()
     } else {
         std::env::current_dir()?.canonicalize()?.join(path)
     };
     validate_path(&path, false)?;
-    replace_entry(&path, WriteMode::Unconditional, |file| {
-        file.write_all(contents)
-    })
+    Ok(path)
 }
 
 fn invalid(message: &str) -> io::Error {

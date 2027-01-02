@@ -105,11 +105,12 @@ fn collect_stop_issues(
     if clean {
         return Ok((details, summary));
     }
-    let index = indexer::build_index(&root, &cfg.codemap)?;
-    let deps = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
+    let mut scan = crate::scan::Scan::new(&root);
+    let index = indexer::scan_index(&scan, &cfg.codemap, false)?;
+    let deps = deps::build_dep_graph(&scan, &cfg.codemap, &index)?;
 
     // Codemap sync or check (quiet: never pollute stdout for Antigravity JSON protocol)
-    let rendered = render_codemap(&root, &cfg, &index, &deps)?;
+    let rendered = render_codemap(&scan, &cfg, &index, &deps)?;
     let out_rel = &cfg.codemap.output;
     let out_path = if sync_codemap {
         crate::atomicfile::project_path(&root, Path::new(out_rel)).map_err(|err| {
@@ -150,6 +151,7 @@ fn collect_stop_issues(
                     write_mode,
                 )
                 .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
+                scan.refresh_after_write();
             }
         } else {
             details.push(format!(
@@ -158,7 +160,7 @@ fn collect_stop_issues(
         }
     }
 
-    let doc_issues = match collect_doc_lint_issues(&root, &cfg, &index) {
+    let doc_issues = match collect_doc_lint_issues(&scan, &cfg, &index) {
         Ok((_, issues)) => issues,
         Err(err) if format == HookFormat::Agy => {
             details.push(format!("[doc-lint] {err}"));
@@ -171,7 +173,7 @@ fn collect_stop_issues(
     }
 
     let arch_violations = match collect_arch_violations(
-        &root,
+        &scan,
         &cfg.arch_lint,
         &cfg.codemap,
         &deps,
@@ -185,12 +187,12 @@ fn collect_stop_issues(
         }
         Err(err) => return Err(err),
     };
-    let (_, policy_issues) = crate::policy::check_ui_and_i18n(&root, &cfg, None)?;
+    let (_, policy_issues) = crate::policy::check_ui_and_i18n(&scan, &cfg, None)?;
     for issue in arch_violations
         .into_iter()
         .map(ReportIssue::from)
         .chain(crate::releasenotes::check(&root, &cfg, None)?)
-        .chain(crate::onboarding::check(&root, &cfg.onboarding_tours)?.issues)
+        .chain(crate::onboarding::check(&scan, &cfg.onboarding_tours)?.issues)
         .chain(policy_issues)
     {
         let text = issue.text();

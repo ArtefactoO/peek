@@ -14,9 +14,9 @@ max_lines = 600
 strict_ratchet = true
 
 [arch_lint.file_size.allow_max]
-"src/indexer.rs" = 776
+"src/indexer.rs" = 761
 "src/openapidiff.rs" = 1040
-"src/seclint.rs" = 1264
+"src/seclint.rs" = 1262
 
 [arch_lint.security]
 forbid_secrets = true

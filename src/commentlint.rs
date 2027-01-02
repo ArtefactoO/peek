@@ -3,12 +3,10 @@ use crate::archlint::ArchViolation;
 use crate::config::{CodemapConfig, CommentLintConfig};
 use crate::docrefs::DocRefs;
 use crate::gitdiff::Changes;
+use crate::scan::Scan;
 use crate::sources::language;
 use regex::Regex;
-use std::fs;
-use std::path::Path;
 use std::sync::LazyLock;
-use tree_sitter::Parser;
 
 const DIRECTIVE_PREFIXES: &[&str] = &[
     "go:",
@@ -39,27 +37,20 @@ const DIRECTIVE_PREFIXES: &[&str] = &[
 ];
 
 pub fn check_comments(
-    root: &Path,
+    scan: &Scan<'_>,
     cfg: &CommentLintConfig,
     codemap_cfg: &CodemapConfig,
     changes: Option<&Changes>,
 ) -> Result<Vec<ArchViolation>, String> {
     let allow_set = build_globset(&cfg.allow_files)?;
+    let root = scan.root;
     let references = DocRefs::new(root, codemap_cfg);
-    let ignore = crate::gitignore::GitIgnore::for_root(root);
     let mut seen = std::collections::BTreeSet::new();
     let mut violations = Vec::new();
 
     for inc in &codemap_cfg.include_dirs {
         let base = root.join(inc);
-        if !base.exists() {
-            continue;
-        }
-        for entry in crate::sources::walk(root, &base, &ignore).flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
+        for path in scan.paths(&base) {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             let Some(language) = language(ext) else {
                 continue;
@@ -75,14 +66,13 @@ pub fn check_comments(
             {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(path) else {
+            let Ok(src) = scan.read(&path) else {
                 continue;
             };
-            let mut parser = Parser::new();
-            parser.set_language(&language).map_err(|e| e.to_string())?;
-            if let Some(tree) = parser.parse(&src, None) {
-                let secrets = crate::seclint::secret_ranges(&src);
-                for block in comment_blocks(tree.root_node(), &src) {
+            if let Some(tree) = src.tree(language).map_err(|e| e.to_string())? {
+                let src = src.text.as_str();
+                let secrets = crate::seclint::secret_ranges(src);
+                for block in comment_blocks(tree.root_node(), src) {
                     let ctx = CommentContext {
                         cfg,
                         references: &references,
@@ -90,7 +80,7 @@ pub fn check_comments(
                         changes,
                         file: &rel,
                         python: ext == "py",
-                        src: &src,
+                        src,
                         secrets: &secrets,
                     };
                     ctx.check(&block, &mut violations);
@@ -375,6 +365,9 @@ fn truncate(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::path::Path;
+    use tree_sitter::Parser;
 
     #[test]
     fn enforces_comment_tags_banners_and_block_limit() {
@@ -412,7 +405,7 @@ func Run() {
             ..Default::default()
         };
 
-        let v = check_comments(&tmp, &cfg, &cm, None).unwrap();
+        let v = check_comments(&Scan::new(&tmp), &cfg, &cm, None).unwrap();
         let rules: Vec<&str> = v.iter().map(|x| x.rule.as_str()).collect();
         assert!(rules.contains(&"comment-block-size"), "got {rules:?}");
         assert!(rules.contains(&"comment-banner"), "got {rules:?}");
@@ -448,7 +441,7 @@ func Run() {
             require_inline_tags: vec!["WHY:".into(), "SECURITY:".into()],
             ..Default::default()
         };
-        let v = check_comments(&tmp, &cfg, &cm, None).unwrap();
+        let v = check_comments(&Scan::new(&tmp), &cfg, &cm, None).unwrap();
         assert_eq!(
             v.len(),
             1,
@@ -496,7 +489,7 @@ function run() {
             include_dirs: vec!["src".into()],
             ..Default::default()
         };
-        let violations = check_comments(&root, &cfg, &codemap, None).unwrap();
+        let violations = check_comments(&Scan::new(&root), &cfg, &codemap, None).unwrap();
         assert_eq!(
             violations
                 .iter()

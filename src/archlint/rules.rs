@@ -3,7 +3,7 @@ use crate::config::{ArchRule, CodemapConfig, RuleScope};
 use crate::deps::imports::Resolver;
 use crate::deps::{self, DepGraph};
 use crate::gitdiff::Changes;
-use crate::{seclint, sources};
+use crate::{scan::Scan, seclint, sources};
 use regex::Regex;
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,25 +11,26 @@ use std::fs;
 use std::path::Path;
 
 pub(super) fn check(
-    root: &Path,
+    project: &Scan<'_>,
     rules: &[ArchRule],
     codemap: &CodemapConfig,
     graph: &DepGraph,
     changes: Option<&Changes>,
 ) -> Result<Vec<ArchViolation>, String> {
-    check_with_scan(root, rules, codemap, graph, changes, |dirs| {
-        sources::files(root, dirs)
+    check_with_scan(project, rules, codemap, graph, changes, |dirs| {
+        project.files(dirs)
     })
 }
 
 fn check_with_scan(
-    root: &Path,
+    project: &Scan<'_>,
     rules: &[ArchRule],
     codemap: &CodemapConfig,
     graph: &DepGraph,
     changes: Option<&Changes>,
     scan: impl Fn(&[String]) -> BTreeSet<String>,
 ) -> Result<Vec<ArchViolation>, String> {
+    let root = project.root;
     let repo = OnceCell::new();
     let code = OnceCell::new();
     let repo_files = || repo.get_or_init(|| scan(&[".".into()]));
@@ -56,6 +57,7 @@ fn check_with_scan(
     let mut resolver = None;
     let read = |file: &str| fs::read_to_string(root.join(file)).ok();
     let mut parsed = BTreeMap::new();
+    let unreadable = Vec::new();
     let mut violations = Vec::new();
     let canonical_root = OnceCell::new();
     let mut canonical_imports = BTreeMap::new();
@@ -107,12 +109,11 @@ fn check_with_scan(
                 let imports = match parsed.entry(file.clone()) {
                     std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::btree_map::Entry::Vacant(entry) => {
-                        let imports = if let Some(src) = read(file) {
-                            resolver.extract(file, &src, read)?.0
+                        if let Ok(src) = project.read(&root.join(file)) {
+                            entry.insert(resolver.extract(file, &src, read)?.0)
                         } else {
-                            Vec::new()
-                        };
-                        entry.insert(imports)
+                            &unreadable
+                        }
                     }
                 };
                 for import in imports {
@@ -156,8 +157,8 @@ fn check_with_scan(
             }
 
             if let Some(re) = pattern.as_ref().filter(|_| from_file) {
-                if let Some(src) = read(file) {
-                    check_pattern(re, &src, |line, detail| {
+                if let Ok(src) = project.read(&root.join(file)) {
+                    check_pattern(re, &src.text, |line, detail| {
                         patterns.push(ArchViolation {
                             severity: rule.severity,
                             rule: rule.name.clone(),
@@ -253,7 +254,7 @@ forbid_pattern = "two"
             scans.set(0);
             let graph = DepGraph::default();
             check_with_scan(
-                Path::new("."),
+                &Scan::new(Path::new(".")),
                 &config.arch_lint.rules,
                 &codemap,
                 &graph,

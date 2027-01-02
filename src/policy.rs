@@ -59,19 +59,19 @@ pub fn read_text(root: &Path, path: &str) -> io::Result<String> {
 }
 
 pub fn check_ui_and_i18n(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     cfg: &crate::config::Config,
     base: Option<&str>,
 ) -> Result<(Option<String>, Vec<ReportIssue>), String> {
     let (ui_status, mut issues) = crate::uipolicy::check(
-        root,
+        scan,
         &cfg.ui_policy,
         &cfg.codemap,
         cfg.standards_dir_env.as_deref(),
         base,
     )?;
     issues.extend(crate::i18nlint::check(
-        root,
+        scan,
         &cfg.i18n_lint,
         cfg.standards_dir_env.as_deref(),
     ));
@@ -79,14 +79,14 @@ pub fn check_ui_and_i18n(
 }
 
 pub fn check(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     cfg: &crate::config::Config,
     base: Option<&str>,
 ) -> Result<(Vec<String>, Vec<ReportIssue>), String> {
-    let (ui_status, mut issues) = check_ui_and_i18n(root, cfg, base)?;
+    let (ui_status, mut issues) = check_ui_and_i18n(scan, cfg, base)?;
     let mut statuses: Vec<_> = ui_status.into_iter().collect();
     if let Some(skills) = &cfg.skills {
-        let skills = skills.inspect(root);
+        let skills = skills.inspect(scan.root);
         statuses.push(skills.summary());
         issues.extend(skills.issues());
     }

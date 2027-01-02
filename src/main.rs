@@ -31,6 +31,7 @@ mod ratchet;
 mod releasenotes;
 mod report;
 mod routeguards;
+mod scan;
 mod seclint;
 mod skills;
 mod sources;
@@ -42,7 +43,8 @@ mod testhygiene;
 mod uipolicy;
 
 use clap::{Args, Parser, Subcommand};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -75,6 +77,13 @@ struct CheckOptions {
     report: report::Options,
 }
 
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Auto-detect stack and bootstrap .peek.toml, AGENTS.md, hooks, and CODEMAP.md
@@ -84,14 +93,8 @@ enum Commands {
         force: bool,
     },
     /// Generate or verify the repository CODEMAP.md
-    Codemap {
-        /// Fail with non-zero exit if the file on disk differs from generated output
-        #[arg(long)]
-        check: bool,
-        /// Override output path relative to repo root
-        #[arg(long)]
-        output: Option<String>,
-    },
+    #[command(visible_alias = "codemap")]
+    Map(codemap::Options),
     /// Validate documentation links, line-ref rules, AGENTS.md budgets, and live code anchors
     DocLint(report::Options),
     /// Enforce architectural import boundaries, forbidden patterns, and god-file size budgets
@@ -157,11 +160,9 @@ enum Commands {
     /// Show local Git changes and project context without running checks
     Status(status::Options),
     /// Summarize a saved peek JSON report without running checks
-    Summary {
-        /// Path to a report saved with --format json
-        #[arg(long)]
-        report: PathBuf,
-    },
+    Summary(summary::Options),
+    /// Compare saved peek JSON reports without running checks
+    Diff(summary::DiffOptions),
     /// Show changed modules, downstream blast radius, frontend consumers, and docs to review
     Impact {
         /// Git base ref for diff (e.g. origin/main)
@@ -186,13 +187,22 @@ enum Commands {
         limit: usize,
     },
     /// Check configured developer tools and agent skills
-    Doctor,
+    Doctor(doctor::Options),
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    if let Commands::Status(options) = &cli.command {
-        return status::run(cli.config.as_deref(), options);
+    match &cli.command {
+        Commands::Status(options) => return status::run(cli.config.as_deref(), options),
+        Commands::Summary(options) => return summary::run(options),
+        Commands::Diff(options) => return summary::diff(options),
+        Commands::Map(options) => {
+            return run_diagnostic(&cli, options.format, |root, cfg| options.run(root, cfg));
+        }
+        Commands::Doctor(options) => {
+            return run_diagnostic(&cli, options.format(), |root, cfg| options.run(root, &cfg));
+        }
+        _ => {}
     }
     if let Err(err) = run(cli) {
         eprintln!("peek: {}", seclint::redact(&err));
@@ -201,19 +211,44 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run(cli: Cli) -> Result<(), String> {
-    if let Commands::Summary { report } = &cli.command {
-        return summary::run(report);
+fn run_diagnostic(
+    cli: &Cli,
+    format: OutputFormat,
+    run: impl FnOnce(&Path, config::Config) -> Result<u8, String>,
+) -> ExitCode {
+    let result = (|| {
+        let (root, path) = config::find_repo_root(cli.config.as_deref())?;
+        run(&root, config::load_config(&path)?)
+    })();
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            eprintln!("peek: {}", seclint::redact(&err));
+            if matches!(format, OutputFormat::Json) {
+                let _ = write_cli_line(serde_json::json!({"ok": false, "status": "error"}));
+            }
+            ExitCode::from(2)
+        }
     }
+}
 
+fn write_cli_line(line: impl std::fmt::Display) -> Result<(), String> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| format!("cannot write stdout: {error}"))
+}
+
+fn run(cli: Cli) -> Result<(), String> {
     if let Commands::Init { force } = cli.command {
         let root = std::env::current_dir().map_err(|e| format!("cannot get cwd: {e}"))?;
         init::run_init(&root, force)?;
         let cfg_path = root.join(".peek.toml");
         if cfg_path.is_file() {
             let cfg = config::load_config(&cfg_path)?;
-            let index = indexer::build_index(&root, &cfg.codemap)?;
-            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
+            let mut scan = scan::Scan::new(&root);
+            let index = indexer::scan_index(&scan, &cfg.codemap, false)?;
+            let dep_graph = deps::build_dep_graph(&scan, &cfg.codemap, &index)?;
             let output = atomicfile::project_path(&root, std::path::Path::new(&cfg.codemap.output))
                 .map_err(|err| format!("failed to write {}: {err}", cfg.codemap.output))?;
             let preserve = !force
@@ -225,10 +260,10 @@ fn run(cli: Cli) -> Result<(), String> {
             if preserve {
                 println!("init: preserved existing {}", cfg.codemap.output);
             } else {
-                codemap::run_codemap(&root, &cfg, &index, &dep_graph, None, false)?;
+                codemap::run_codemap(&mut scan, &cfg, &index, &dep_graph)?;
             }
             println!();
-            audit::run_audit(&root, &cfg, &index, &dep_graph)?;
+            audit::run_audit(&scan, &cfg, &index, &dep_graph)?;
         }
         return Ok(());
     }
@@ -279,18 +314,17 @@ fn run(cli: Cli) -> Result<(), String> {
     let cfg = config::load_config(&cfg_path)?;
 
     match cli.command {
-        Commands::Init { .. } | Commands::Status(_) | Commands::Summary { .. } => unreachable!(),
-        Commands::Codemap { check, output } => {
-            let index = indexer::build_index(&root, &cfg.codemap)?;
-            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
-            codemap::run_codemap(&root, &cfg, &index, &dep_graph, output.as_deref(), check)
+        Commands::Init { .. } | Commands::Status(_) | Commands::Summary(_) | Commands::Diff(_) => {
+            unreachable!()
         }
+        Commands::Map(_) | Commands::Doctor(_) => unreachable!(),
         Commands::DocLint(options) => {
-            let index = indexer::build_index(&root, &cfg.codemap)?;
+            let scan = scan::Scan::new(&root);
+            let index = indexer::scan_index(&scan, &cfg.codemap, false)?;
             if options.legacy() {
-                doclint::run_doc_lint(&root, &cfg, &index)
+                doclint::run_doc_lint(&scan, &cfg, &index)
             } else {
-                let (count, issues) = doclint::collect_doc_lint_issues(&root, &cfg, &index)?;
+                let (count, issues) = doclint::collect_doc_lint_issues(&scan, &cfg, &index)?;
                 let status = format!(
                     "doc-lint: {count} doc(s) checked (symbols indexed: {})",
                     index.symbol_names.len()
@@ -299,15 +333,16 @@ fn run(cli: Cli) -> Result<(), String> {
             }
         }
         Commands::ArchLint(options) => {
+            let scan = scan::Scan::new(&root);
             if options.report.is_text() {
-                archlint::print_ratchet_hints(&root, cfg.arch_lint.file_size.as_ref())?;
+                archlint::print_ratchet_hints(&scan, cfg.arch_lint.file_size.as_ref())?;
             }
-            let index = indexer::build_index(&root, &cfg.codemap)?;
-            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
+            let index = indexer::scan_index(&scan, &cfg.codemap, false)?;
+            let dep_graph = deps::build_dep_graph(&scan, &cfg.codemap, &index)?;
             let base = options.changed.base.as_deref();
             if options.report.legacy() {
                 archlint::run_arch_lint(
-                    &root,
+                    &scan,
                     &cfg.arch_lint,
                     &cfg.codemap,
                     &dep_graph,
@@ -315,7 +350,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     &cfg.frontend.api_scan_dirs,
                 )
             } else {
-                let issues = arch_issues(&root, &cfg, &dep_graph, base)?;
+                let issues = arch_issues(&scan, &cfg, &dep_graph, base)?;
                 let status = arch_status(&issues);
                 options.report.emit(&root, "arch-lint", &issues, &[status])
             }
@@ -324,7 +359,9 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Sync { options, ratchet } => {
             run_checks(&root, &cfg, &options, false, ratchet.then_some(&cfg_path)).map(drop)
         }
-        Commands::Ratchet { check } => ratchet::run(&root, &cfg_path, &cfg, check, false),
+        Commands::Ratchet { check } => {
+            ratchet::run(&mut scan::Scan::new(&root), &cfg_path, &cfg, check, false)
+        }
         Commands::MergeCodemap {
             base: _,
             ours: _,
@@ -332,9 +369,10 @@ fn run(cli: Cli) -> Result<(), String> {
             output,
         } => codemap::merge_codemap(&root, &cfg, &output.expect("driver mode handled above")),
         Commands::Audit => {
-            let index = indexer::build_index(&root, &cfg.codemap)?;
-            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
-            audit::run_audit(&root, &cfg, &index, &dep_graph)
+            let scan = scan::Scan::new(&root);
+            let index = indexer::scan_index(&scan, &cfg.codemap, false)?;
+            let dep_graph = deps::build_dep_graph(&scan, &cfg.codemap, &index)?;
+            audit::run_audit(&scan, &cfg, &index, &dep_graph)
         }
         Commands::Impact {
             base,
@@ -391,14 +429,6 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Commands::Doctor => {
-            let tools = doctor::run_doctor(&cfg.doctor);
-            let skills = cfg
-                .skills
-                .as_ref()
-                .map(|skills| skills.inspect(&root).doctor());
-            tools.and(skills.unwrap_or(Ok(())))
-        }
         Commands::HookStop { .. }
         | Commands::InstallHooks { .. }
         | Commands::HookPreCommit { .. } => unreachable!(),
@@ -412,11 +442,12 @@ fn run_checks(
     check: bool,
     ratchet_path: Option<&std::path::Path>,
 ) -> Result<String, String> {
+    let mut scan = scan::Scan::new(root);
     if check && options.report.is_text() {
-        archlint::print_ratchet_hints(root, cfg.arch_lint.file_size.as_ref())?;
+        archlint::print_ratchet_hints(&scan, cfg.arch_lint.file_size.as_ref())?;
     }
-    let index = indexer::build_index(root, &cfg.codemap)?;
-    let deps = deps::build_dep_graph(root, &cfg.codemap, &index)?;
+    let index = indexer::scan_index(&scan, &cfg.codemap, false)?;
+    let deps = deps::build_dep_graph(&scan, &cfg.codemap, &index)?;
     let base = options.changed.base.as_deref();
     let command = if check { "check" } else { "sync" };
     let mode = if check {
@@ -424,13 +455,13 @@ fn run_checks(
     } else {
         codemap::Mode::Sync
     };
-    let codemap = codemap::codemap_status(root, cfg, &index, &deps, None, mode);
+    let codemap = codemap::codemap_status(&mut scan, cfg, &index, &deps, None, mode);
     let ratcheted;
     let cfg = if let Some(path) = ratchet_path {
         if let Err(error) = codemap {
             return Err(error);
         }
-        ratchet::run(root, path, cfg, false, !options.report.legacy())?;
+        ratchet::run(&mut scan, path, cfg, false, !options.report.legacy())?;
         ratcheted = config::load_config(path)?;
         &ratcheted
     } else {
@@ -449,20 +480,20 @@ fn run_checks(
                 String::new()
             }
         };
-        let (count, docs) = doclint::collect_doc_lint_issues(root, cfg, &index)?;
+        let (count, docs) = doclint::collect_doc_lint_issues(&scan, cfg, &index)?;
         statuses.push(format!(
             "doc-lint: {count} doc(s) checked (symbols indexed: {})",
             index.symbol_names.len()
         ));
         issues.extend(docs);
-        let arch = arch_issues(root, cfg, &deps, base)?;
+        let arch = arch_issues(&scan, cfg, &deps, base)?;
         statuses.push(arch_status(&arch));
         issues.extend(arch);
         issues.extend(releasenotes::check(root, cfg, base)?);
-        let tours = onboarding::check(root, &cfg.onboarding_tours)?;
+        let tours = onboarding::check(&scan, &cfg.onboarding_tours)?;
         statuses.extend(tours.status);
         issues.extend(tours.issues);
-        let (policy_status, policy_issues) = policy::check(root, cfg, base)?;
+        let (policy_status, policy_issues) = policy::check(&scan, cfg, base)?;
         statuses.extend(policy_status);
         issues.extend(policy_issues);
         options.report.emit(root, command, &issues, &statuses)?;
@@ -481,12 +512,12 @@ fn run_checks(
             String::new()
         }
     };
-    if let Err(error) = doclint::run_doc_lint(root, cfg, &index) {
+    if let Err(error) = doclint::run_doc_lint(&scan, cfg, &index) {
         eprintln!("peek: {}", seclint::redact(&error));
         failed.push("doc-lint");
     }
     if let Err(error) = archlint::run_arch_lint(
-        root,
+        &scan,
         &cfg.arch_lint,
         &cfg.codemap,
         &deps,
@@ -500,14 +531,14 @@ fn run_checks(
     if print_findings(&notes) {
         failed.push("release-notes");
     }
-    let tours = onboarding::check(root, &cfg.onboarding_tours)?;
+    let tours = onboarding::check(&scan, &cfg.onboarding_tours)?;
     if let Some(status) = tours.status {
         println!("{status}");
     }
     if print_findings(&tours.issues) {
         failed.push("onboarding-tours");
     }
-    let (statuses, issues) = policy::check(root, cfg, base)?;
+    let (statuses, issues) = policy::check(&scan, cfg, base)?;
     for status in statuses {
         println!("{}", seclint::redact(&status));
     }
@@ -546,13 +577,13 @@ fn arch_status(issues: &[report::ReportIssue]) -> String {
 }
 
 fn arch_issues(
-    root: &std::path::Path,
+    scan: &scan::Scan<'_>,
     cfg: &config::Config,
     deps: &deps::DepGraph,
     base: Option<&str>,
 ) -> Result<Vec<report::ReportIssue>, String> {
     Ok(archlint::collect_arch_violations(
-        root,
+        scan,
         &cfg.arch_lint,
         &cfg.codemap,
         deps,

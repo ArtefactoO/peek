@@ -273,7 +273,7 @@ fn findings_summary_rejects_malformed_foreign_and_inconsistent_reports_without_e
     ] {
         repo.file("report.json", input);
         let output = summary(&repo, "report.json");
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains("invalid peek JSON report"), "{error}");
@@ -281,7 +281,7 @@ fn findings_summary_rejects_malformed_foreign_and_inconsistent_reports_without_e
     }
     for path in ["missing.json", ".git"] {
         let output = summary(&repo, path);
-        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(output.status.code(), Some(2));
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8(output.stderr)
             .unwrap()
@@ -365,7 +365,7 @@ fn findings_summary_rejects_duplicate_fields_and_positional_arrays() {
     ] {
         repo.file("report.json", invalid);
         let result = summary(&repo, "report.json");
-        assert_eq!(result.status.code(), Some(1));
+        assert_eq!(result.status.code(), Some(2));
         assert!(result.stdout.is_empty());
         assert_eq!(
             String::from_utf8(result.stderr).unwrap().trim(),

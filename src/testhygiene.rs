@@ -1,11 +1,9 @@
 use crate::archlint::{build_globset, ArchViolation};
 use crate::config::{default_true, CodemapConfig};
 use crate::gitdiff::Changes;
-use crate::sources::{self, arguments, closing, extension, Source};
+use crate::sources::{self, arguments, closing, extension};
 use regex::Regex;
 use serde::Deserialize;
-use std::fs;
-use std::path::Path;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -33,7 +31,7 @@ pub fn is_test(file: &str) -> bool {
 }
 
 pub fn check(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     codemap: &CodemapConfig,
     cfg: &Config,
     changes: Option<&Changes>,
@@ -50,16 +48,18 @@ pub fn check(
         Regex::new(r"\b(?:thread|tokio\s*::\s*time)\s*::\s*sleep\s*\(").unwrap(),
     ];
 
-    for file in sources::files(root, &codemap.include_dirs) {
+    for file in scan.files(&codemap.include_dirs) {
         if !is_test(&file)
             || allowed.is_match(&file)
             || changes.is_some_and(|changes| !changes.files.contains(&file))
         {
             continue;
         }
-        let text =
-            fs::read_to_string(root.join(&file)).map_err(|e| format!("cannot read {file}: {e}"))?;
-        let Some(source) = Source::parse(&file, &text) else {
+        let current = scan
+            .read(&scan.root.join(&file))
+            .map_err(|e| format!("cannot read {file}: {e}"))?;
+        let text = &current.text;
+        let Some(source) = current.source(extension(&file)) else {
             continue;
         };
         let rule = match extension(&file) {
@@ -82,7 +82,7 @@ pub fn check(
                 let positive = sources::enclosing_call(&source, hit.range())
                     .and_then(|call| call.child_by_field_name("arguments"))
                     .and_then(|args| sources::children(args).get(1).copied())
-                    .is_some_and(|delay| positive_js_number(delay, &text));
+                    .is_some_and(|delay| positive_js_number(delay, text));
                 if !positive {
                     continue;
                 }
@@ -101,7 +101,7 @@ pub fn check(
             }
 
             let line = source.line(hit.start());
-            if source.escaped(&text, hit.start()..end + 1, &["test-ok", "arch-ok"]) {
+            if source.escaped(text, hit.start()..end + 1, &["test-ok", "arch-ok"]) {
                 continue;
             }
             violations.push(ArchViolation {
@@ -171,17 +171,18 @@ fn positive_js_number(mut node: tree_sitter::Node<'_>, text: &str) -> bool {
     raw.parse::<f64>().is_ok_and(|value| value > 0.0)
 }
 
-pub fn pyramid(root: &Path, codemap: &CodemapConfig) -> (usize, usize) {
+pub fn pyramid(scan: &crate::scan::Scan<'_>, codemap: &CodemapConfig) -> (usize, usize) {
     let (mut unit, mut integration) = (0, 0);
-    for file in sources::files(root, &codemap.include_dirs) {
+    for file in scan.files(&codemap.include_dirs) {
         if !is_test(&file) {
             continue;
         }
         if file
             .split('/')
             .any(|part| matches!(part, "e2e" | "integration" | "integration_tests"))
-            || fs::read_to_string(root.join(&file))
-                .is_ok_and(|text| text.contains("playwright") || text.contains("TEST_DATABASE_URL"))
+            || scan.read(&scan.root.join(&file)).is_ok_and(|text| {
+                text.text.contains("playwright") || text.text.contains("TEST_DATABASE_URL")
+            })
         {
             integration += 1;
         } else {

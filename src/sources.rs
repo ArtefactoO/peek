@@ -4,6 +4,7 @@ use crate::gitdiff::repo_path;
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::Path;
+use std::rc::Rc;
 use tree_sitter::{Node, Parser, Tree};
 use walkdir::WalkDir;
 
@@ -26,14 +27,7 @@ pub fn walk<'a>(
     ignore: &'a crate::gitignore::GitIgnore,
 ) -> impl Iterator<Item = walkdir::Result<walkdir::DirEntry>> + 'a {
     let base = base.as_ref();
-    let safe_base = !root.is_symlink()
-        && base.strip_prefix(root).ok().is_some_and(|relative| {
-            let mut path = root.to_path_buf();
-            relative.components().all(|component| {
-                path.push(component);
-                !matches!(component, std::path::Component::ParentDir) && !path.is_symlink()
-            })
-        });
+    let safe_base = safe_base(root, base);
     WalkDir::new(base)
         .follow_root_links(false)
         .sort_by_file_name()
@@ -42,12 +36,25 @@ pub fn walk<'a>(
             safe_base
                 && !(entry.depth() > 0
                     && entry.file_type().is_dir()
-                    && entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| HARD_SKIP_DIRS.contains(&name)))
+                    && hard_skip(Some(entry.file_name())))
                 && !ignore.is_ignored_path(root, entry.path())
         })
+}
+
+pub fn safe_base(root: &Path, base: &Path) -> bool {
+    !root.is_symlink()
+        && base.strip_prefix(root).ok().is_some_and(|relative| {
+            let mut path = root.to_path_buf();
+            relative.components().all(|component| {
+                path.push(component);
+                !matches!(component, std::path::Component::ParentDir) && !path.is_symlink()
+            })
+        })
+}
+
+pub fn hard_skip(name: Option<&std::ffi::OsStr>) -> bool {
+    name.and_then(|name| name.to_str())
+        .is_some_and(|name| HARD_SKIP_DIRS.contains(&name))
 }
 
 pub fn includes_file(roots: &[std::path::PathBuf], file: &Path) -> bool {
@@ -133,27 +140,29 @@ pub fn policy_comment(comment: &str, marker: &str) -> bool {
 pub struct Source {
     pub uncommented: String,
     pub code: String,
-    pub tree: Tree,
+    pub tree: Rc<Tree>,
     lines: Vec<usize>,
     comments: Vec<Range<usize>>,
 }
 
 impl Source {
     pub fn parse(file: &str, text: &str) -> Option<Self> {
-        let mut parser = Parser::new();
-        parser.set_language(&language(extension(file))?).ok()?;
-        let tree = parser.parse(text, None)?;
+        let tree = parse_tree(language(extension(file))?, text).ok()??;
+        Some(Self::from_tree(tree, text))
+    }
+
+    pub fn from_tree(tree: Rc<Tree>, text: &str) -> Self {
         let mut uncommented = text.as_bytes().to_vec();
         let mut code = uncommented.clone();
         let mut comments = Vec::new();
         mask_nodes(tree.root_node(), &mut uncommented, &mut code, &mut comments);
-        Some(Self {
+        Self {
             uncommented: String::from_utf8(uncommented).unwrap(),
             code: String::from_utf8(code).unwrap(),
             tree,
             lines: line_starts(text),
             comments,
-        })
+        }
     }
 
     pub fn line(&self, byte: usize) -> usize {
@@ -200,6 +209,15 @@ impl Source {
                 })
             })
     }
+}
+
+pub fn parse_tree(
+    grammar: tree_sitter::Language,
+    text: &str,
+) -> Result<Option<Rc<Tree>>, tree_sitter::LanguageError> {
+    let mut parser = Parser::new();
+    parser.set_language(&grammar)?;
+    Ok(parser.parse(text, None).map(Rc::new))
 }
 
 pub fn descendants(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {

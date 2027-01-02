@@ -71,7 +71,7 @@ impl Config {
 }
 
 pub fn check(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     cfg: &Config,
     codemap: &CodemapConfig,
     env: Option<&str>,
@@ -80,6 +80,7 @@ pub fn check(
     if !cfg.enabled {
         return Ok((None, Vec::new()));
     }
+    let root = scan.root;
     let rules = match cfg.rules(root, env) {
         Ok(rules) => rules,
         Err(err) => {
@@ -100,7 +101,7 @@ pub fn check(
     let exclude = crate::archlint::build_globset(&cfg.exclude)?;
     let mut issues = Vec::new();
     let mut copy = copy::Review::new(root, rules.warn_ui_copy, base);
-    for file in crate::sources::files(root, &[".".into()]) {
+    for file in scan.files(&[".".into()]) {
         if !matches!(
             crate::sources::extension(&file),
             "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs"
@@ -110,18 +111,21 @@ pub fn check(
         {
             continue;
         }
-        let text = crate::policy::read_text(root, &file)
+        let current = scan
+            .safe_read(&file)
             .map_err(|err| format!("cannot read UI source {file}: {err}"))?;
-        let source =
-            Source::parse(&file, &text).ok_or_else(|| format!("cannot parse UI source {file}"))?;
+        let text = current.text.as_str();
+        let source = current
+            .source(crate::sources::extension(&file))
+            .ok_or_else(|| format!("cannot parse UI source {file}"))?;
         let mut candidates = Vec::new();
         inspect(
             &source,
-            &text,
+            text,
             &rules,
-            |node, name| copy.inspect(&file, &source, &text, node, name, &mut candidates),
+            |node, name| copy.inspect(&file, &source, text, node, name, &mut candidates),
             |node, rule, detail| {
-                if !source.policy_escape(&text, node.start_byte(), "ui-ok:") {
+                if !source.policy_escape(text, node.start_byte(), "ui-ok:") {
                     let mut issue = crate::policy::issue(
                         "ui-policy",
                         cfg.severity,
@@ -131,7 +135,7 @@ pub fn check(
                         detail,
                     );
                     if rule == identity::RULE {
-                        issue.identity = Some(identity::for_element(&file, node, &text));
+                        issue.identity = Some(identity::for_element(&file, node, text));
                     }
                     issues.push(issue);
                 }
