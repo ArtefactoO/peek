@@ -185,7 +185,7 @@ fn collect_stop_issues(
         }
         Err(err) => return Err(err),
     };
-    let (_, policy_issues) = crate::policy::check_ui_and_i18n(&root, &cfg)?;
+    let (_, policy_issues) = crate::policy::check_ui_and_i18n(&root, &cfg, None)?;
     for issue in arch_violations
         .into_iter()
         .map(ReportIssue::from)

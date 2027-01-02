@@ -14,7 +14,7 @@ Static repository mapping and policy checks.
 | `src/hook` | 1 | `install` (fn) |
 | `src/onboarding` | 2 | `Attribute` (struct), `HelperConfig` (struct), `attributes` (fn), `infer` (fn) |
 | `src/sources` | 1 | `Literal` (struct) |
-| `src/uipolicy` | 1 | `for_element` (fn), `mark_repeats` (fn) |
+| `src/uipolicy` | 3 | `Candidate` (struct), `Review` (struct), `for_element` (fn), `mark_repeats` (fn) |
 
 ## Module Dependencies
 
@@ -26,4 +26,4 @@ Static repository mapping and policy checks.
 | `src/deps` | `src` |
 | `src/hook` | `src` |
 | `src/onboarding` | `src` |
-| `src/uipolicy` | `src` |
+| `src/uipolicy` | `src`, `src/sources` |

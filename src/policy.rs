@@ -61,12 +61,14 @@ pub fn read_text(root: &Path, path: &str) -> io::Result<String> {
 pub fn check_ui_and_i18n(
     root: &Path,
     cfg: &crate::config::Config,
+    base: Option<&str>,
 ) -> Result<(Option<String>, Vec<ReportIssue>), String> {
     let (ui_status, mut issues) = crate::uipolicy::check(
         root,
         &cfg.ui_policy,
         &cfg.codemap,
         cfg.standards_dir_env.as_deref(),
+        base,
     )?;
     issues.extend(crate::i18nlint::check(
         root,
@@ -79,8 +81,9 @@ pub fn check_ui_and_i18n(
 pub fn check(
     root: &Path,
     cfg: &crate::config::Config,
+    base: Option<&str>,
 ) -> Result<(Vec<String>, Vec<ReportIssue>), String> {
-    let (ui_status, mut issues) = check_ui_and_i18n(root, cfg)?;
+    let (ui_status, mut issues) = check_ui_and_i18n(root, cfg, base)?;
     let mut statuses: Vec<_> = ui_status.into_iter().collect();
     if let Some(skills) = &cfg.skills {
         let skills = skills.inspect(root);
