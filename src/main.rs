@@ -462,7 +462,7 @@ fn run_checks(
         let tours = onboarding::check(root, &cfg.onboarding_tours)?;
         statuses.extend(tours.status);
         issues.extend(tours.issues);
-        let (policy_status, policy_issues) = policy::check(root, cfg)?;
+        let (policy_status, policy_issues) = policy::check(root, cfg, base)?;
         statuses.extend(policy_status);
         issues.extend(policy_issues);
         options.report.emit(root, command, &issues, &statuses)?;
@@ -507,7 +507,7 @@ fn run_checks(
     if print_findings(&tours.issues) {
         failed.push("onboarding-tours");
     }
-    let (statuses, issues) = policy::check(root, cfg)?;
+    let (statuses, issues) = policy::check(root, cfg, base)?;
     for status in statuses {
         println!("{}", seclint::redact(&status));
     }

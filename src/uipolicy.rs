@@ -1,3 +1,4 @@
+mod copy;
 mod identity;
 
 use crate::config::CodemapConfig;
@@ -21,6 +22,7 @@ pub struct Config {
     forbid_savebar_with_manual_actions: Option<bool>,
     forbid_button_in_column_def: Option<bool>,
     forbid_delete_in_drawer_footer: Option<bool>,
+    warn_ui_copy: Option<bool>,
     severity: Severity,
     max_violations: Option<usize>,
 }
@@ -34,6 +36,7 @@ struct Rules {
     forbid_savebar_with_manual_actions: bool,
     forbid_button_in_column_def: bool,
     forbid_delete_in_drawer_footer: bool,
+    warn_ui_copy: bool,
 }
 
 impl Config {
@@ -62,6 +65,7 @@ impl Config {
         rules.forbid_delete_in_drawer_footer = self
             .forbid_delete_in_drawer_footer
             .unwrap_or(rules.forbid_delete_in_drawer_footer);
+        rules.warn_ui_copy = self.warn_ui_copy.unwrap_or(rules.warn_ui_copy);
         Ok(rules)
     }
 }
@@ -71,6 +75,7 @@ pub fn check(
     cfg: &Config,
     codemap: &CodemapConfig,
     env: Option<&str>,
+    base: Option<&str>,
 ) -> Result<(Option<String>, Vec<ReportIssue>), String> {
     if !cfg.enabled {
         return Ok((None, Vec::new()));
@@ -94,6 +99,7 @@ pub fn check(
     let include = crate::archlint::build_globset(&cfg.include)?;
     let exclude = crate::archlint::build_globset(&cfg.exclude)?;
     let mut issues = Vec::new();
+    let mut copy = copy::Review::new(root, rules.warn_ui_copy, base);
     for file in crate::sources::files(root, &[".".into()]) {
         if !matches!(
             crate::sources::extension(&file),
@@ -108,22 +114,30 @@ pub fn check(
             .map_err(|err| format!("cannot read UI source {file}: {err}"))?;
         let source =
             Source::parse(&file, &text).ok_or_else(|| format!("cannot parse UI source {file}"))?;
-        inspect(&source, &text, &rules, |node, rule, detail| {
-            if !source.policy_escape(&text, node.start_byte(), "ui-ok:") {
-                let mut issue = crate::policy::issue(
-                    "ui-policy",
-                    cfg.severity,
-                    rule,
-                    &file,
-                    source.line(node.start_byte()),
-                    detail,
-                );
-                if rule == identity::RULE {
-                    issue.identity = Some(identity::for_element(&file, node, &text));
+        let mut candidates = Vec::new();
+        inspect(
+            &source,
+            &text,
+            &rules,
+            |node, name| copy.inspect(&file, &source, &text, node, name, &mut candidates),
+            |node, rule, detail| {
+                if !source.policy_escape(&text, node.start_byte(), "ui-ok:") {
+                    let mut issue = crate::policy::issue(
+                        "ui-policy",
+                        cfg.severity,
+                        rule,
+                        &file,
+                        source.line(node.start_byte()),
+                        detail,
+                    );
+                    if rule == identity::RULE {
+                        issue.identity = Some(identity::for_element(&file, node, &text));
+                    }
+                    issues.push(issue);
                 }
-                issues.push(issue);
-            }
-        });
+            },
+        );
+        copy.finish(root, &file, &source, candidates);
     }
     let count = issues.len();
     let status = match cfg.max_violations {
@@ -140,13 +154,15 @@ pub fn check(
         None => format!("ui-policy: {count} violation(s)"),
     };
     identity::mark_repeats(&mut issues);
+    issues.extend(copy.warnings);
     Ok((Some(status), issues))
 }
 
 fn inspect<'a>(
     source: &'a Source,
-    text: &str,
+    text: &'a str,
     rules: &Rules,
+    mut visit_tag: impl FnMut(Node<'a>, &'a str),
     mut emit: impl FnMut(Node<'a>, &str, String),
 ) {
     let root = source.tree.root_node();
@@ -170,6 +186,7 @@ fn inspect<'a>(
         let Some(name) = tag(node, text) else {
             continue;
         };
+        visit_tag(node, name);
         if rules.forbid_raw_elements.iter().any(|raw| raw == name) {
             emit(node, identity::RULE, format!("raw JSX element <{name}>"));
         }
@@ -552,39 +569,4 @@ fn drawer_footer(node: Node<'_>, text: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recognizes_handler_and_translation_labels_but_ignores_conditional_icons() {
-        let text = r#"
-          const columns: ColumnDef<Row>[] = [
-            { cell: () => <Button>{ok ? <YesIcon /> : <NoIcon />}</Button> },
-            { cell: () => <Button>{ok && <YesIcon />}</Button> },
-            { cell: () => <Button>{t('see.details')}</Button> },
-          ];
-          const view = <><SaveBar/><Button onClick={actions.onCancel} /><Drawer footer={
-            <Button>{t('actions.delete')}</Button>
-          } /></>;
-        "#;
-        let source = Source::parse("ui.tsx", text).unwrap();
-        let rules = Rules {
-            forbid_savebar_with_manual_actions: true,
-            forbid_button_in_column_def: true,
-            forbid_delete_in_drawer_footer: true,
-            ..Rules::default()
-        };
-        let mut findings = Vec::new();
-        inspect(&source, text, &rules, |_, rule, _| {
-            findings.push(rule.to_owned())
-        });
-        assert_eq!(
-            findings,
-            [
-                "button-in-column-def",
-                "savebar-manual-actions",
-                "delete-in-drawer-footer"
-            ]
-        );
-    }
-}
+mod tests;

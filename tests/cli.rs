@@ -1061,3 +1061,10 @@ mod status;
 
 #[path = "findings/cases.rs"]
 mod findings;
+
+#[path = "ui_copy/cases.rs"]
+mod ui_copy;
+
+#[cfg(unix)]
+#[path = "wrapper/latest.rs"]
+mod wrapper_latest;

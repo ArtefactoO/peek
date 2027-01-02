@@ -162,7 +162,41 @@ jobs:
             test -f "peek-${target}.tar.gz"
           done
           sha256sum "$@" > SHA256SUMS.txt
+      - name: Check release state
+        id: release-state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          tag_sha=$(gh api "$repo/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)
+          if [[ "$tag_sha" != "$GITHUB_SHA" ]]; then
+            echo "Release tag $GITHUB_REF_NAME no longer points to the verified commit" >&2
+            exit 1
+          fi
+
+          release=$(gh api --paginate --slurp "$repo/releases?per_page=100" |
+            jq -ec --arg tag "$GITHUB_REF_NAME" '
+              if type != "array" or any(.[]; type != "array") then error("invalid release listing")
+              else [.[][] | select(.tag_name == $tag)] end |
+              if length > 1 then error("multiple releases for " + $tag) else .[0] // {} end')
+          if [[ "$release" == '{}' ]] ||
+            jq -e '.draft == true and .prerelease == false' <<< "$release" >/dev/null; then
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          else
+            uploaded=$(jq -c '
+              if .draft == false and .prerelease == false and (.assets | type) == "array" then
+                [.assets[] | select(.state == "uploaded") | .name]
+              else error("expected a published stable release") end' <<< "$release")
+            for asset in artifacts/peek-*.tar.gz artifacts/SHA256SUMS.txt; do
+              if ! jq -e --arg name "${asset##*/}" 'index($name) != null' <<< "$uploaded" >/dev/null; then
+                echo "Published release $GITHUB_REF_NAME is missing uploaded asset ${asset##*/}" >&2
+                exit 1
+              fi
+            done
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+          fi
       - name: Publish GitHub Release
+        if: steps.release-state.outputs.publish == 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
@@ -170,3 +204,22 @@ jobs:
             artifacts/SHA256SUMS.txt
           fail_on_unmatched_files: true
           generate_release_notes: true
+          make_latest: legacy
+      - name: Advance latest Git tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          latest_tag=$(gh api "$repo/releases/latest" --jq .tag_name)
+          if [ "$latest_tag" != "$GITHUB_REF_NAME" ]; then
+            echo "GitHub's latest release is $latest_tag, skipping $GITHUB_REF_NAME"
+            exit 0
+          fi
+
+          current_sha=$(gh api "$repo/git/matching-refs/tags/latest" \
+            --jq '.[] | select(.ref == "refs/tags/latest") | .object.sha')
+          if [ -z "$current_sha" ]; then
+            gh api --method POST "$repo/git/refs" -f ref=refs/tags/latest -f sha="$GITHUB_SHA" --silent
+          elif [ "$current_sha" != "$GITHUB_SHA" ]; then
+            gh api --method PATCH "$repo/git/refs/tags/latest" -f sha="$GITHUB_SHA" -F force=false --silent
+          fi
