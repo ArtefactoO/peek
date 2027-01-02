@@ -7,7 +7,7 @@ Static repository mapping and policy checks.
 
 | Module | Files | Key Exported Symbols / Notes |
 |---|---:|---|
-| `src` | 43 | `AdrEntry` (struct), `AdrIndex` (struct), `AffectedFormat` (enum), `ArchLintConfig` (struct), `ArchRule` (struct), `ArchViolation` (struct), `AuditConfig` (struct), `Changes` (struct), `Check` (struct), `CheckedMap` (struct) (+167) |
+| `src` | 43 | `AdrEntry` (struct), `AdrIndex` (struct), `AffectedFormat` (enum), `ArchLintConfig` (struct), `ArchRule` (struct), `ArchViolation` (struct), `AuditConfig` (struct), `Changes` (struct), `Check` (struct), `CheckedMap` (struct) (+169) |
 | `src/archlint` | 1 | `check` (fn) |
 | `src/audit` | 1 | `modules` (fn) |
 | `src/deps` | 2 | `Import` (struct), `ImportKind` (enum), `RelativeImport` (struct), `Resolver` (struct), `directory_only` (fn), `ignored_asset` (fn), `is_declaration` (fn), `repo_relative` (fn), `targets` (fn) |
