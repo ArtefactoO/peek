@@ -334,3 +334,152 @@ fn rejects_bad_inputs_and_protects_output_and_sources() {
         );
     }
 }
+
+#[test]
+fn rejects_overlap_through_a_missing_output_directory_on_either_side() {
+    let repo = Fixture::new("missing-parent");
+    let errors = report(&[issue("arch", "rule", 1, "error", None)]);
+    let clean = report(&[]);
+    repo.file("A.json", &errors);
+    repo.file("left/diff.json", &errors);
+    for head in [&clean, &errors] {
+        repo.file("C.json", head);
+        repo.file("right/diff.json", head);
+        for (base, head_path, out, dir) in [
+            ("left/diff.json", "C.json", "left/missing/..", "left"),
+            ("A.json", "right/diff.json", "right/missing/..", "right"),
+        ] {
+            for format in ["text", "json"] {
+                let (stdout, stderr) = repo.run(
+                    &[
+                        "diff", "--base", base, "--head", head_path, "--out", out, "--format",
+                        format,
+                    ],
+                    2,
+                );
+                assert!(stdout.is_empty());
+                assert!(stderr.contains("parent traversal crosses a missing directory"));
+                assert_eq!(fs::read_to_string(repo.0.join(base)).unwrap(), *errors);
+                assert_eq!(fs::read_to_string(repo.0.join(head_path)).unwrap(), *head);
+                assert!(!repo.0.join(dir).join("missing").exists());
+            }
+        }
+    }
+
+    let (stdout, stderr) = repo.run(
+        &[
+            "diff",
+            "--base",
+            "left/diff.json",
+            "--head",
+            "C.json",
+            "--out",
+            "right/../left",
+        ],
+        2,
+    );
+    assert!(stdout.is_empty() && stderr.contains("overlaps an input"));
+    let (stdout, _) = repo.run(
+        &[
+            "diff",
+            "--base",
+            "A.json",
+            "--head",
+            "C.json",
+            "--out",
+            "left/../new/deep",
+            "--format",
+            "json",
+        ],
+        1,
+    );
+    assert_eq!(
+        fs::read_to_string(repo.0.join("new/deep/diff.json")).unwrap(),
+        stdout
+    );
+}
+
+#[test]
+fn report_enums_require_json_strings() {
+    let repo = Fixture::new("enum-shapes");
+    let errors = report(&[issue("arch", "rule", 1, "error", None)]);
+    let clean = report(&[]);
+    repo.file("base/report.json", &clean);
+    repo.file("head.json", &errors);
+    let (saved, _) = repo.diff("head.json", 1);
+    for (field, value) in [
+        ("kind", "peek_diff"),
+        ("coverage", "unknown"),
+        ("severity", "error"),
+    ] {
+        repo.file(
+            "bad-diff.json",
+            saved.replace(
+                &format!("\"{field}\":\"{value}\""),
+                &format!("\"{field}\":{{\"{value}\":null}}"),
+            ),
+        );
+        assert!(repo.summary("bad-diff.json", 2).0.is_empty());
+    }
+
+    let invalid = errors.replace("\"severity\":\"error\"", "\"severity\":{\"error\":null}");
+    for (base, head) in [(&invalid, &errors), (&clean, &invalid)] {
+        repo.file("base/report.json", base);
+        repo.file("head.json", head);
+        let (stdout, error) = repo.diff("head.json", 2);
+        assert!(stdout.is_empty() && error.contains("invalid peek JSON report"));
+        assert_eq!(
+            fs::read_to_string(repo.0.join("out/diff.json")).unwrap(),
+            saved
+        );
+        let path = if base == &invalid {
+            "base/report.json"
+        } else {
+            "head.json"
+        };
+        assert!(repo.summary(path, 2).0.is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_stdout_is_reported_before_replacing_a_saved_diff() {
+    let repo = Fixture::new("closed-stdout");
+    let errors = report(&[issue("arch", "rule", 1, "error", None)]);
+    repo.file("base/report.json", report(&[]));
+    repo.file("head.json", &errors);
+    let (saved, _) = repo.diff("head.json", 1);
+    let check = |args: &[&str]| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let result = Command::new(env!("CARGO_BIN_EXE_peek"))
+            .current_dir(&repo.0)
+            .args(args)
+            .stdout(writer)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(result.stderr).unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("cannot write stdout") && !stderr.contains("panicked"));
+    };
+    for format in ["text", "json"] {
+        check(&[
+            "diff",
+            "--base",
+            "head.json",
+            "--head",
+            "base",
+            "--out",
+            "out",
+            "--format",
+            format,
+        ]);
+        assert_eq!(
+            fs::read_to_string(repo.0.join("out/diff.json")).unwrap(),
+            saved
+        );
+        for path in ["head.json", "out/diff.json"] {
+            check(&["summary", "--report", path, "--format", format]);
+        }
+    }
+}

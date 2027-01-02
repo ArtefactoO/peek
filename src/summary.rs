@@ -1,10 +1,12 @@
+mod output;
+
 use crate::report::{JsonReport, Severity};
 use clap::{Args, ValueEnum};
-use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
+use output::{encode, print_json, write_stdout};
+use serde::de::{value::MapAccessDeserializer, IntoDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
-use std::fs;
 use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -49,6 +51,7 @@ pub struct DiffOptions {
 #[serde(deny_unknown_fields)]
 struct Issue {
     source: String,
+    #[serde(deserialize_with = "string_enum")]
     severity: Severity,
     rule: String,
     file: String,
@@ -58,6 +61,10 @@ struct Issue {
     ambiguous: bool,
     detail: String,
     reason: String,
+}
+
+fn string_enum<'de, D: Deserializer<'de>, T: Deserialize<'de>>(input: D) -> Result<T, D::Error> {
+    T::deserialize(String::deserialize(input)?.into_deserializer())
 }
 
 // Derived structs accept positional sequences as well as maps.
@@ -203,8 +210,7 @@ fn summarize(options: &Options) -> Result<(), String> {
     .unwrap();
     writeln!(output, "Full report: {}", path_label(path)).unwrap();
     output.push_str("Exit 0 means the report was read. No checks were run.\n");
-    print!("{output}");
-    Ok(())
+    write_stdout(&output)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -245,6 +251,7 @@ impl fmt::Display for Counts {
 struct Observation {
     source: String,
     rule: String,
+    #[serde(deserialize_with = "string_enum")]
     severity: Severity,
     file: String,
     line: usize,
@@ -301,8 +308,10 @@ enum Coverage {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Comparison {
+    #[serde(deserialize_with = "string_enum")]
     kind: Kind,
     schema_version: u32,
+    #[serde(deserialize_with = "string_enum")]
     coverage: Coverage,
     base_summary: Object<Counts>,
     head_summary: Object<Counts>,
@@ -368,12 +377,11 @@ impl Comparison {
 
     fn summarize(&self, format: Format, path: &Path) -> Result<(), String> {
         match format {
-            Format::Text => {
-                print!("Saved diff:\n{}", self.counts_text());
-                println!("Full report: {}", path_label(path));
-                println!("Exit 0 means the report was read. No checks were run.");
-                Ok(())
-            }
+            Format::Text => write_stdout(&format!(
+                "Saved diff:\n{}Full report: {}\nExit 0 means the report was read. No checks were run.\n",
+                self.counts_text(),
+                path_label(path)
+            )),
             Format::Json => print_json(&serde_json::json!({
                 "kind": "peek_diff_summary",
                 "schema_version": 1,
@@ -462,26 +470,6 @@ fn diff_input(path: &Path) -> Result<(PathBuf, Saved), String> {
     Ok((path, parse_report(&bytes)?))
 }
 
-fn overlaps(input: &Path, output: &Path) -> io::Result<bool> {
-    let output_path = match output.canonicalize() {
-        Ok(path) => path,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    if input == output_path {
-        return Ok(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let input = fs::metadata(input)?;
-        let output = fs::metadata(output_path)?;
-        Ok((input.dev(), input.ino()) == (output.dev(), output.ino()))
-    }
-    #[cfg(not(unix))]
-    Ok(false)
-}
-
 pub fn diff(options: &DiffOptions) -> ExitCode {
     exit(compare_files(options))
 }
@@ -491,20 +479,14 @@ fn compare_files(options: &DiffOptions) -> Result<u8, String> {
     let (head_path, head) = diff_input(&options.head).map_err(|error| format!("head: {error}"))?;
     let diff = compare(&base, &head);
     let out = options.out.as_ref().map(|dir| dir.join("diff.json"));
-    let output_error = |error: io::Error| format!("cannot write diff.json: {error}");
-    if let Some(output) = &out {
-        for input in [&base_path, &head_path] {
-            if overlaps(input, output).map_err(output_error)? {
-                return Err("diff.json destination overlaps an input report".into());
-            }
-        }
-        let bytes = encode(&diff)?;
-        crate::atomicfile::write_report(output, bytes.as_bytes()).map_err(output_error)?;
-    }
-    match options.format {
-        Format::Json => print_json(&diff)?,
+    let destination = out
+        .as_deref()
+        .map(|path| output::destination(path, [&base_path, &head_path]))
+        .transpose()?;
+    let (rendered, file_json) = match options.format {
+        Format::Json => (encode(&diff)?, None),
         Format::Text => {
-            print!("{}", diff.counts_text());
+            let mut text = diff.counts_text();
             for (heading, observations) in [
                 ("Added", &diff.added),
                 ("Absent from head", &diff.absent_from_head),
@@ -512,29 +494,27 @@ fn compare_files(options: &DiffOptions) -> Result<u8, String> {
                 ("Ambiguous head", &diff.ambiguous_head),
             ] {
                 for Object(issue) in observations.iter().take(MAX_EXAMPLES) {
-                    println!("  {heading}: {issue}");
+                    writeln!(text, "  {heading}: {issue}").unwrap();
                 }
             }
             for Object(change) in diff.changed.iter().take(MAX_EXAMPLES) {
-                println!("  Changed: {} -> {}", change.base.0, change.head.0);
+                writeln!(text, "  Changed: {} -> {}", change.base.0, change.head.0).unwrap();
             }
             if let Some(output) = &out {
-                println!("Full report: {}", path_label(output));
+                writeln!(text, "Full report: {}", path_label(output)).unwrap();
             }
+            (
+                text,
+                destination.as_ref().map(|_| encode(&diff)).transpose()?,
+            )
         }
+    };
+    write_stdout(&rendered)?;
+    if let Some(path) = destination {
+        let json = file_json.as_deref().unwrap_or(&rendered);
+        crate::atomicfile::write_report(&path, json.as_bytes()).map_err(output::write_error)?;
     }
     Ok(u8::from(diff.head_summary.0.errors != 0))
-}
-
-fn encode(value: &impl Serialize) -> Result<String, String> {
-    serde_json::to_string(value)
-        .map(|json| json + "\n")
-        .map_err(|_| "cannot encode report JSON".into())
-}
-
-fn print_json(value: &impl Serialize) -> Result<(), String> {
-    print!("{}", encode(value)?);
-    Ok(())
 }
 
 fn exit(result: Result<u8, String>) -> ExitCode {
