@@ -7,13 +7,14 @@ Static repository mapping and policy checks.
 
 | Module | Files | Key Exported Symbols / Notes |
 |---|---:|---|
-| `src` | 44 | `AdrEntry` (struct), `AdrIndex` (struct), `AffectedFormat` (enum), `ArchLintConfig` (struct), `ArchRule` (struct), `ArchViolation` (struct), `AuditConfig` (struct), `Changes` (struct), `Check` (struct), `CheckedMap` (struct) (+172) |
+| `src` | 44 | `AdrEntry` (struct), `AdrIndex` (struct), `AffectedFormat` (enum), `ArchLintConfig` (struct), `ArchRule` (struct), `ArchViolation` (struct), `AuditConfig` (struct), `Changes` (struct), `Check` (struct), `CheckedMap` (struct) (+174) |
 | `src/archlint` | 1 | `check` (fn) |
 | `src/audit` | 1 | `modules` (fn) |
 | `src/deps` | 2 | `Import` (struct), `ImportKind` (enum), `RelativeImport` (struct), `Resolver` (struct), `directory_only` (fn), `ignored_asset` (fn), `is_declaration` (fn), `repo_relative` (fn), `targets` (fn) |
 | `src/hook` | 1 | `install` (fn) |
 | `src/onboarding` | 2 | `Attribute` (struct), `HelperConfig` (struct), `attributes` (fn), `infer` (fn) |
 | `src/sources` | 1 | `Literal` (struct) |
+| `src/summary` | 1 | `destination` (fn), `encode` (fn), `print_json` (fn), `write_error` (fn), `write_stdout` (fn) |
 | `src/uipolicy` | 3 | `Candidate` (struct), `Review` (struct), `for_element` (fn), `mark_repeats` (fn) |
 
 ## Module Dependencies
@@ -26,4 +27,5 @@ Static repository mapping and policy checks.
 | `src/deps` | `src` |
 | `src/hook` | `src` |
 | `src/onboarding` | `src` |
+| `src/summary` | `src` |
 | `src/uipolicy` | `src`, `src/sources` |

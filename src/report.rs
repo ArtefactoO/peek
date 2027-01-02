@@ -59,6 +59,7 @@ pub struct FindingId {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct JsonReport<I> {
     pub ok: bool,
     pub count: usize,

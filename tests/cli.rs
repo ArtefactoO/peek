@@ -1071,3 +1071,6 @@ mod wrapper_latest;
 
 #[path = "scan_refresh/cases.rs"]
 mod scan_refresh;
+
+#[path = "map_doctor/cases.rs"]
+mod map_doctor;

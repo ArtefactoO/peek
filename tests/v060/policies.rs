@@ -492,7 +492,7 @@ fn rebrand_init_version_scaffolding_and_wrapper_cache_use_peek() {
     let version = result(repo.peek(&["--version"]), true);
     assert_eq!(
         String::from_utf8(version.stdout).unwrap().trim(),
-        "peek 0.3.0"
+        "peek 0.4.0"
     );
     result(repo.peek(&["init"]), true);
     assert!(repo.0.join(".peek.toml").is_file());
@@ -510,7 +510,7 @@ fn rebrand_init_version_scaffolding_and_wrapper_cache_use_peek() {
         .unwrap()
         .contains("scripts/peek"));
     let wrapper = include_str!("../../wrapper/peek");
-    assert!(wrapper.contains("${PEEK_VERSION:-v0.3.0}"));
+    assert!(wrapper.contains("${PEEK_VERSION:-v0.4.0}"));
     assert!(wrapper.contains("}/peek/"));
 }
 

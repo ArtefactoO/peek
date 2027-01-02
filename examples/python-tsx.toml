@@ -1,4 +1,4 @@
-# Example for peek v0.3.0.
+# Example for peek v0.4.0.
 [project]
 name = "example-python-tsx"
 summary = "FastAPI backend + React/Expo frontend."
