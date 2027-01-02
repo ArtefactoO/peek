@@ -2,8 +2,8 @@ use crate::config::{ArchLintConfig, CodemapConfig};
 use crate::deps::DepGraph;
 use crate::gitdiff::Changes;
 use crate::report::{self, ReportIssue, Severity};
+use crate::scan::Scan;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use std::fs;
 use std::path::Path;
 
 mod rules;
@@ -19,13 +19,14 @@ pub struct ArchViolation {
 }
 
 pub fn collect_arch_violations(
-    root: &Path,
+    scan: &Scan<'_>,
     cfg: &ArchLintConfig,
     codemap_cfg: &CodemapConfig,
     deps: &DepGraph,
     base: Option<&str>,
     frontend_dirs: &[String],
 ) -> Result<Vec<ArchViolation>, String> {
+    let root = scan.root;
     let comments_changed = cfg.comments.as_ref().is_some_and(|c| c.only_changed);
     let comments_base = base.or(cfg
         .comments
@@ -47,36 +48,30 @@ pub fn collect_arch_violations(
         || (comments_changed && comments_base == base))
         .then(|| Changes::collect(root, base))
         .transpose()?;
-    let mut violations = rules::check(root, &cfg.rules, codemap_cfg, deps, changes.as_ref())?;
+    let mut violations = rules::check(scan, &cfg.rules, codemap_cfg, deps, changes.as_ref())?;
 
     // God-file size budget check with per-file ratchet (allow_max)
     if let Some(fs_cfg) = &cfg.file_size {
         if fs_cfg.max_lines > 0 {
-            let ignore = crate::gitignore::GitIgnore::for_root(root);
             let mut seen = std::collections::BTreeSet::new();
             for inc in &codemap_cfg.include_dirs {
                 let base = root.join(inc);
-                if !base.exists() {
-                    continue;
-                }
-                for entry in crate::sources::walk(root, &base, &ignore).flatten() {
-                    if !entry.file_type().is_file() {
-                        continue;
-                    }
-                    let Ok(rel_path) = entry.path().strip_prefix(root) else {
-                        continue;
-                    };
-                    let rel = rel_path.to_string_lossy().replace('\\', "/");
+                for path in scan.paths(&base) {
+                    let rel = path
+                        .strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/");
                     let Some(ceiling) = file_size_budget(&rel, codemap_cfg, fs_cfg, false) else {
                         continue;
                     };
                     if !seen.insert(rel.clone()) {
                         continue;
                     }
-                    let Ok(src) = fs::read_to_string(entry.path()) else {
+                    let Ok(src) = scan.read(&path) else {
                         continue;
                     };
-                    let lines = src.lines().count();
+                    let lines = src.text.lines().count();
                     if lines > ceiling {
                         violations.push(ArchViolation {
                             severity: crate::report::Severity::Error,
@@ -92,7 +87,7 @@ pub fn collect_arch_violations(
                     }
                 }
             }
-            for (file, lines) in crate::ratchet::reductions(root, fs_cfg)? {
+            for (file, lines) in crate::ratchet::reductions(scan, fs_cfg)? {
                 use crate::ratchet::Reduction;
                 let detail = match lines {
                     Reduction::UnderBudget(lines) if fs_cfg.strict_ratchet => format!(
@@ -124,7 +119,7 @@ pub fn collect_arch_violations(
             .or(changes.as_ref())
             .filter(|_| comments_changed);
         violations.extend(crate::commentlint::check_comments(
-            root,
+            scan,
             c_cfg,
             codemap_cfg,
             selected,
@@ -140,7 +135,7 @@ pub fn collect_arch_violations(
     }
     if let Some(h_cfg) = &cfg.test_hygiene {
         violations.extend(crate::testhygiene::check(
-            root,
+            scan,
             codemap_cfg,
             h_cfg,
             changes.as_ref().filter(|_| hygiene_changed),
@@ -148,18 +143,18 @@ pub fn collect_arch_violations(
     }
     if let Some(s_cfg) = &cfg.security {
         violations.extend(crate::seclint::check(
-            root,
+            scan,
             codemap_cfg,
             s_cfg,
             changes.as_ref().filter(|_| security_changed),
         )?);
     }
     if let Some(q_cfg) = &cfg.query_keys {
-        violations.extend(crate::querykeys::check(root, q_cfg, frontend_dirs)?);
+        violations.extend(crate::querykeys::check(scan, q_cfg, frontend_dirs)?);
     }
-    violations.extend(crate::enumsync::check(root, codemap_cfg, &cfg.enum_sync)?);
+    violations.extend(crate::enumsync::check(scan, codemap_cfg, &cfg.enum_sync)?);
     violations.extend(crate::routeguards::check(
-        root,
+        scan,
         &codemap_cfg.include_dirs,
         &cfg.route_guards,
     )?);
@@ -183,26 +178,26 @@ pub fn collect_arch_violations(
     }
 
     if let Some(e_cfg) = &cfg.env_sync {
-        violations.extend(crate::envsync::check_env_sync(root, e_cfg, codemap_cfg)?);
+        violations.extend(crate::envsync::check_env_sync(scan, e_cfg, codemap_cfg)?);
     }
 
     if let Some(d_cfg) = &cfg.duplicates {
-        violations.extend(crate::duplint::check_duplicates(root, d_cfg, codemap_cfg)?);
+        violations.extend(crate::duplint::check_duplicates(scan, d_cfg, codemap_cfg)?);
     }
 
     if cfg.css_cascade.enabled {
-        violations.extend(crate::csslint::check(root, &cfg.css_cascade, codemap_cfg));
+        violations.extend(crate::csslint::check(scan, &cfg.css_cascade, codemap_cfg));
     }
 
     Ok(violations)
 }
 
 pub fn print_ratchet_hints(
-    root: &Path,
+    scan: &Scan<'_>,
     size: Option<&crate::config::FileSizeConfig>,
 ) -> Result<(), String> {
     if let Some(size) = size {
-        for (file, edit) in crate::ratchet::reductions(root, size)? {
+        for (file, edit) in crate::ratchet::reductions(scan, size)? {
             if let crate::ratchet::Reduction::Tighten(lines) = edit {
                 let previous = size.allow_max[&file];
                 if previous - lines >= 20 {
@@ -216,7 +211,7 @@ pub fn print_ratchet_hints(
 }
 
 pub fn run_arch_lint(
-    root: &Path,
+    scan: &Scan<'_>,
     cfg: &ArchLintConfig,
     codemap_cfg: &CodemapConfig,
     deps: &DepGraph,
@@ -241,7 +236,7 @@ pub fn run_arch_lint(
         return Ok(());
     }
 
-    let violations = collect_arch_violations(root, cfg, codemap_cfg, deps, base, frontend_dirs)?;
+    let violations = collect_arch_violations(scan, cfg, codemap_cfg, deps, base, frontend_dirs)?;
     let warnings = violations
         .iter()
         .filter(|issue| issue.severity == Severity::Warn)
@@ -340,6 +335,7 @@ pub fn build_globset(patterns: &[String]) -> Result<GlobSet, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn enforces_file_size_budget_with_ratchet() {
@@ -371,7 +367,8 @@ mod tests {
             include_dirs: vec!["src".into()],
             ..Default::default()
         };
-        let err = run_arch_lint(&tmp, &cfg, &cm, &DepGraph::default(), None, &[]).unwrap_err();
+        let err = run_arch_lint(&Scan::new(&tmp), &cfg, &cm, &DepGraph::default(), None, &[])
+            .unwrap_err();
         assert!(err.contains("1 violation"), "unexpected: {err}");
         let _ = fs::remove_dir_all(&tmp);
     }

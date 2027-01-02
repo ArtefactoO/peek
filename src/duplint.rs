@@ -1,12 +1,11 @@
 use crate::archlint::build_globset;
 use crate::archlint::ArchViolation;
 use crate::config::{CodemapConfig, DuplicateLintConfig};
+use crate::scan::Scan;
 use crate::sources::language;
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
 use std::hash::{BuildHasher, RandomState};
-use std::path::Path;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 #[derive(Debug, Clone)]
 struct FnOccurrence {
@@ -17,7 +16,7 @@ struct FnOccurrence {
 }
 
 pub fn check_duplicates(
-    root: &Path,
+    scan: &Scan<'_>,
     cfg: &DuplicateLintConfig,
     codemap_cfg: &CodemapConfig,
 ) -> Result<Vec<ArchViolation>, String> {
@@ -28,20 +27,13 @@ pub fn check_duplicates(
         return Err("arch_lint.duplicates.similarity must be between 0.5 and 1.0".into());
     }
     let allow_set = build_globset(&cfg.allow_files)?;
-    let ignore = crate::gitignore::GitIgnore::for_root(root);
+    let root = scan.root;
     let mut functions = Vec::new();
     let mut seen = HashSet::new();
 
     for inc in &codemap_cfg.include_dirs {
         let base = root.join(inc);
-        if !base.exists() {
-            continue;
-        }
-        for entry in crate::sources::walk(root, &base, &ignore).flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
+        for path in scan.paths(&base) {
             let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             let Some(ts_lang) = language(ext) else {
                 continue;
@@ -53,10 +45,16 @@ pub fn check_duplicates(
             if codemap_cfg.excludes(&rel) || allow_set.is_match(&rel) || !seen.insert(rel.clone()) {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(path) else {
+            let Ok(src) = scan.read(&path) else {
                 continue;
             };
-            collect_file_functions(ext, &ts_lang, &rel, &src, cfg, &mut functions)?;
+            let Some(tree) = src
+                .tree(ts_lang)
+                .map_err(|e| format!("tree-sitter init failed for {rel}: {e}"))?
+            else {
+                continue;
+            };
+            collect_file_functions(ext, tree.root_node(), &rel, &src.text, cfg, &mut functions);
         }
     }
 
@@ -140,21 +138,13 @@ fn similar_functions(
 
 fn collect_file_functions(
     ext: &str,
-    ts_lang: &tree_sitter::Language,
+    root: Node<'_>,
     rel: &str,
     src: &str,
     cfg: &DuplicateLintConfig,
     functions: &mut Vec<(Vec<String>, FnOccurrence)>,
-) -> Result<(), String> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(ts_lang)
-        .map_err(|e| format!("tree-sitter init failed for {rel}: {e}"))?;
-    let Some(tree) = parser.parse(src, None) else {
-        return Ok(());
-    };
-
-    let mut stack = vec![tree.root_node()];
+) {
+    let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if let Some((name, body_node)) = extract_function_node(node, src) {
             let start_row = body_node.start_position().row;
@@ -196,8 +186,6 @@ fn collect_file_functions(
             stack.push(ch);
         }
     }
-
-    Ok(())
 }
 
 fn extract_function_node<'a>(node: Node<'a>, src: &str) -> Option<(String, Node<'a>)> {
@@ -299,7 +287,23 @@ fn normalize_ast(ext: &str, body: Node<'_>, src: &str, literals: bool) -> Vec<St
 
 #[cfg(test)]
 mod tests {
+    fn collect_test_functions(
+        ext: &str,
+        lang: &tree_sitter::Language,
+        rel: &str,
+        src: &str,
+        cfg: &DuplicateLintConfig,
+        functions: &mut Vec<(Vec<String>, FnOccurrence)>,
+    ) -> Result<(), String> {
+        let tree = crate::sources::parse_tree(lang.clone(), src)
+            .unwrap()
+            .unwrap();
+        collect_file_functions(ext, tree.root_node(), rel, src, cfg, functions);
+        Ok(())
+    }
+
     use super::*;
+    use std::fs;
 
     #[test]
     fn detects_structurally_identical_functions_with_renamed_vars() {
@@ -358,7 +362,7 @@ func ProcessBeta(values []int) int {
             min_lines: 10,
             ..Default::default()
         };
-        let v = check_duplicates(&tmp, &cfg, &cm).unwrap();
+        let v = check_duplicates(&Scan::new(&tmp), &cfg, &cm).unwrap();
         assert_eq!(v.len(), 1, "expected 1 duplicate, got {v:?}");
         assert_eq!(v[0].rule, "duplicate-fn");
         let _ = fs::remove_dir_all(&tmp);
@@ -381,11 +385,11 @@ function two() {
             min_lines: 2,
             ..Default::default()
         };
-        collect_file_functions("ts", &lang, "src/test.ts", source, &cfg, &mut functions).unwrap();
+        collect_test_functions("ts", &lang, "src/test.ts", source, &cfg, &mut functions).unwrap();
         assert_ne!(functions[0].0, functions[1].0);
         cfg.normalize_literals = true;
         functions.clear();
-        collect_file_functions("ts", &lang, "src/test.ts", source, &cfg, &mut functions).unwrap();
+        collect_test_functions("ts", &lang, "src/test.ts", source, &cfg, &mut functions).unwrap();
         assert_eq!(functions[0].0, functions[1].0);
     }
 
@@ -413,7 +417,7 @@ return [options.count, options.value, ...values];
             similarity: 0.85,
             ..Default::default()
         };
-        collect_file_functions(
+        collect_test_functions(
             "ts",
             &language("ts").unwrap(),
             "src/test.ts",
@@ -453,7 +457,7 @@ return [options.count, options.value, ...values];
         ] {
             let mut normalized = Vec::new();
             for source in functions {
-                collect_file_functions(
+                collect_test_functions(
                     ext,
                     &language(ext).unwrap(),
                     "test",

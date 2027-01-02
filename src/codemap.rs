@@ -8,6 +8,7 @@ use crate::extractors::{
 };
 use crate::frontend::extract_frontend;
 use crate::indexer::RepoIndex;
+use crate::scan::Scan;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -44,11 +45,12 @@ pub fn is_generated(map: &str) -> bool {
 }
 
 pub fn render_codemap(
-    root: &Path,
+    scan: &Scan<'_>,
     cfg: &Config,
     index: &RepoIndex,
     deps: &DepGraph,
 ) -> Result<String, String> {
+    let root = scan.root;
     let mut out = String::new();
     let _ = writeln!(out, "{HEADER}");
     let _ = writeln!(out, "# Code Map — {}\n", cfg.project.name);
@@ -144,7 +146,7 @@ pub fn render_codemap(
     }
 
     // Frontend section (routes, primitives, design tokens, API consumers)
-    let fe = extract_frontend(root, &cfg.frontend, &cfg.codemap, index)?;
+    let fe = extract_frontend(scan, &cfg.frontend, &cfg.codemap, index)?;
     if !fe.routes.is_empty()
         || !fe.primitives.is_empty()
         || !fe.token_groups.is_empty()
@@ -387,7 +389,7 @@ fn sync_destination(root: &Path, output: &str) -> Result<Option<Vec<u8>>, String
 }
 
 pub fn run_codemap(
-    root: &Path,
+    scan: &Scan<'_>,
     cfg: &Config,
     index: &RepoIndex,
     deps: &DepGraph,
@@ -395,7 +397,7 @@ pub fn run_codemap(
     check: bool,
 ) -> Result<(), String> {
     let mode = if check { Mode::Check } else { Mode::Replace };
-    match codemap_status(root, cfg, index, deps, output_override, mode)? {
+    match codemap_status(scan, cfg, index, deps, output_override, mode)? {
         Ok(map) => {
             println!("{}", map.status);
             Ok(())
@@ -410,13 +412,14 @@ pub struct CheckedMap {
 }
 
 pub fn codemap_status(
-    root: &Path,
+    scan: &Scan<'_>,
     cfg: &Config,
     index: &RepoIndex,
     deps: &DepGraph,
     output_override: Option<&str>,
     mode: Mode,
 ) -> Result<Result<CheckedMap, crate::report::ReportIssue>, String> {
+    let root = scan.root;
     let out_rel = output_override.unwrap_or(&cfg.codemap.output);
     let out_path = root.join(out_rel);
     let snapshot = if matches!(mode, Mode::Sync) {
@@ -424,7 +427,7 @@ pub fn codemap_status(
     } else {
         None
     };
-    let rendered = render_codemap(root, cfg, index, deps)?;
+    let rendered = render_codemap(scan, cfg, index, deps)?;
 
     if matches!(mode, Mode::Check) {
         let existing = fs::read_to_string(&out_path).unwrap_or_default();
@@ -493,9 +496,10 @@ pub fn codemap_status(
 }
 
 pub fn merge_codemap(root: &Path, cfg: &Config, output: &Path) -> Result<(), String> {
-    let index = crate::indexer::build_merge_index(root, &cfg.codemap)?;
-    let deps = crate::deps::build_dep_graph(root, &cfg.codemap, &index)?;
-    let rendered = render_codemap(root, cfg, &index, &deps)?;
+    let scan = crate::scan::Scan::new(root);
+    let index = crate::indexer::scan_index(&scan, &cfg.codemap, true)?;
+    let deps = crate::deps::build_dep_graph(&scan, &cfg.codemap, &index)?;
+    let rendered = render_codemap(&scan, cfg, &index, &deps)?;
     crate::atomicfile::write_report(output, rendered.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", output.display()))
 }

@@ -1,9 +1,11 @@
 use super::module_dir;
 use super::ts_impact::{ignored_asset, is_declaration, ImportKind, RelativeImport};
+use crate::scan::ScannedFile;
 use crate::sources;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
-use tree_sitter::Parser;
+use std::rc::Rc;
+use tree_sitter::{Language, LanguageError, Tree};
 
 pub(crate) struct Import {
     pub line: usize,
@@ -68,10 +70,12 @@ impl<'a> Resolver<'a> {
     pub fn extract(
         &mut self,
         file: &str,
-        src: &str,
+        current: &ScannedFile,
         read: impl Fn(&str) -> Option<String>,
     ) -> Result<(Vec<Import>, bool), String> {
         let ext = sources::extension(file);
+        let src = current.text.as_str();
+        let parse = |grammar| current.tree(grammar);
         let imports = match ext {
             "go" => {
                 let module = Path::new(module_dir(file)).ancestors().find_map(|dir| {
@@ -85,6 +89,7 @@ impl<'a> Resolver<'a> {
                 extract_go_imports(
                     file,
                     src,
+                    parse,
                     module
                         .as_ref()
                         .and_then(|(dir, prefix)| prefix.as_deref().map(|prefix| (*dir, prefix))),
@@ -95,14 +100,16 @@ impl<'a> Resolver<'a> {
                     self.root,
                     file,
                     src,
-                    ext,
+                    parse(sources::language(ext).expect("TypeScript extension"))
+                        .map_err(|e| e.to_string())?
+                        .ok_or("TypeScript import parsing failed")?,
                     self.files,
                     self.known_modules,
                     self.lint_imports,
                 );
             }
-            "py" => extract_py_imports(file, src, self.files, &self.python_dirs),
-            "rs" => extract_rs_imports(file, src, self.files, self.known_modules),
+            "py" => extract_py_imports(file, current, self.files, &self.python_dirs),
+            "rs" => extract_rs_imports(file, current, self.files, self.known_modules),
             _ => Vec::new(),
         };
         Ok((imports, false))
@@ -147,14 +154,13 @@ fn go_module(raw: &str) -> Option<&str> {
 fn extract_go_imports(
     file: &str,
     src: &str,
+    parse: impl FnOnce(Language) -> Result<Option<Rc<Tree>>, LanguageError>,
     module: Option<(&Path, &str)>,
 ) -> Result<Vec<Import>, String> {
     let prefix_slash = module.map(|(_, prefix)| format!("{prefix}/"));
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_go::LANGUAGE.into())
-        .map_err(|e| format!("tree-sitter go init failed: {e}"))?;
-    let Some(tree) = parser.parse(src, None) else {
+    let Some(tree) = parse(tree_sitter_go::LANGUAGE.into())
+        .map_err(|e| format!("tree-sitter go init failed: {e}"))?
+    else {
         return Ok(Vec::new());
     };
 
@@ -201,20 +207,14 @@ fn extract_ts_imports(
     root: &Path,
     file: &str,
     src: &str,
-    ext: &str,
+    tree: Rc<Tree>,
     files: &BTreeSet<String>,
     known_modules: &BTreeSet<String>,
     lint_imports: bool,
 ) -> Result<(Vec<Import>, bool), String> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&sources::language(ext).expect("TypeScript extension"))
-        .map_err(|e| e.to_string())?;
-    let tree = parser
-        .parse(src, None)
-        .ok_or("TypeScript import parsing failed")?;
     let mut pending = vec![tree.root_node()];
     let parent = Path::new(module_dir(file));
+    let ext = sources::extension(file);
     let js_source = matches!(ext, "js" | "jsx" | "mjs" | "cjs");
     // Keep TypeScript CommonJS calls out of the module graph.
     let require_calls = lint_imports || js_source;
@@ -352,13 +352,13 @@ fn normalized_module(path: &Path) -> String {
 
 fn extract_py_imports(
     file: &str,
-    src: &str,
+    current: &ScannedFile,
     files: &BTreeSet<String>,
     python_dirs: &BTreeSet<String>,
 ) -> Vec<Import> {
-    use crate::sources::{descendants, Source};
+    use crate::sources::descendants;
 
-    let Some(source) = Source::parse(file, src) else {
+    let Some(source) = current.source("py") else {
         return Vec::new();
     };
     let is_package = |path: &str| {
@@ -469,17 +469,17 @@ fn extract_py_imports(
 
 fn extract_rs_imports(
     file: &str,
-    src: &str,
+    current: &ScannedFile,
     files: &BTreeSet<String>,
     known_modules: &BTreeSet<String>,
 ) -> Vec<Import> {
-    use crate::sources::{children, descendants, Source};
+    use crate::sources::{children, descendants};
 
     let from = Path::new(module_dir(file));
     let base = from
         .ancestors()
         .find(|dir| dir.file_name().is_some_and(|name| name == "src"));
-    let Some(source) = Source::parse(file, src) else {
+    let Some(source) = current.source("rs") else {
         return Vec::new();
     };
     let mut out = Vec::new();

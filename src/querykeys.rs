@@ -1,9 +1,7 @@
 use crate::archlint::{build_globset, ArchViolation};
-use crate::sources::{self, children, descendants, extension, Source};
+use crate::sources::{children, descendants, extension};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::Path;
 use tree_sitter::Node;
 
 #[derive(Debug, Deserialize)]
@@ -18,7 +16,7 @@ pub struct Config {
 }
 
 pub fn check(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     cfg: &Config,
     frontend_dirs: &[String],
 ) -> Result<Vec<ArchViolation>, String> {
@@ -31,20 +29,22 @@ pub fn check(
     let mut defined = BTreeSet::new();
     let mut used = Vec::new();
 
-    for file in sources::files(root, dirs) {
+    for file in scan.files(dirs) {
         if !matches!(extension(&file), "ts" | "tsx")
             || crate::impact::is_test_path(&file)
             || allowed.is_match(&file)
         {
             continue;
         }
-        let raw =
-            fs::read_to_string(root.join(&file)).map_err(|e| format!("cannot read {file}: {e}"))?;
-        let Some(source) = Source::parse(&file, &raw) else {
+        let current = scan
+            .read(&scan.root.join(&file))
+            .map_err(|e| format!("cannot read {file}: {e}"))?;
+        let Some(source) = current.source(extension(&file)) else {
             continue;
         };
+        let raw = &current.text;
         let text = source.uncommented.as_str();
-        let secrets = crate::seclint::secret_ranges(&raw);
+        let secrets = crate::seclint::secret_ranges(raw);
         let root = source.tree.root_node();
         let bindings = bindings(root, text);
         let mut filters = BTreeSet::new();
@@ -86,7 +86,7 @@ pub fn check(
             for expression in expressions {
                 if let Some(key) = resolve(expression, &bindings, text) {
                     if !source.escaped_at(
-                        &raw,
+                        raw,
                         expression.start_byte(),
                         call.byte_range(),
                         &["query-ok", "arch-ok"],

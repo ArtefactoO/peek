@@ -1,8 +1,8 @@
 use crate::config::CodemapConfig;
+use crate::scan::{Scan, ScannedFile};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SymbolKind {
@@ -73,31 +73,20 @@ pub struct RepoIndex {
 }
 
 pub fn build_index(root: &Path, cfg: &CodemapConfig) -> Result<RepoIndex, String> {
-    build(root, cfg, false)
+    scan_index(&Scan::new(root), cfg, false)
 }
 
-pub fn build_merge_index(root: &Path, cfg: &CodemapConfig) -> Result<RepoIndex, String> {
-    build(root, cfg, true)
-}
-
-fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<RepoIndex, String> {
+pub fn scan_index(
+    scan: &Scan<'_>,
+    cfg: &CodemapConfig,
+    check_conflicts: bool,
+) -> Result<RepoIndex, String> {
+    let root = scan.root;
     let mut index = RepoIndex::default();
-    let ignore = crate::gitignore::GitIgnore::for_root(root);
 
     for inc in &cfg.include_dirs {
         let base = root.join(inc);
-        if !base.exists() {
-            continue;
-        }
-        for entry in crate::sources::walk(root, &base, &ignore) {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
+        for path in scan.paths(&base) {
             let rel = match path.strip_prefix(root) {
                 Ok(r) => r.to_string_lossy().replace('\\', "/"),
                 Err(_) => continue,
@@ -105,14 +94,15 @@ fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<Repo
             if cfg.excludes(&rel) {
                 continue;
             }
-            let Some(lang) = detect_lang(path) else {
+            let Some(lang) = detect_lang(&path) else {
                 continue;
             };
-            let Ok(src) = fs::read_to_string(path) else {
+            let Ok(file) = scan.read(&path) else {
                 continue;
             };
 
-            if check_conflicts && has_conflict_block(&src) {
+            let src = file.text.as_str();
+            if check_conflicts && has_conflict_block(src) {
                 return Err(format!("unresolved merge conflict in {rel}"));
             }
 
@@ -123,7 +113,7 @@ fn build(root: &Path, cfg: &CodemapConfig, check_conflicts: bool) -> Result<Repo
                 .unwrap_or_else(|| ".".to_string());
 
             let (doc_comment, file_symbols, is_entrypoint) =
-                parse_file(lang, &rel, &src, check_conflicts)?;
+                parse_file(lang, &rel, &file, check_conflicts)?;
 
             let module = index
                 .modules
@@ -271,15 +261,14 @@ fn language(lang: Lang) -> tree_sitter::Language {
 fn parse_file(
     lang: Lang,
     rel: &str,
-    src: &str,
+    file: &ScannedFile,
     check_conflicts: bool,
 ) -> Result<(Option<String>, Vec<Symbol>, bool), String> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&language(lang))
+    let src = file.text.as_str();
+    let tree = file
+        .tree(language(lang))
         .map_err(|e| format!("tree-sitter language init failed for {rel}: {e}"))?;
-
-    let Some(tree) = parser.parse(src, None) else {
+    let Some(tree) = tree else {
         return Ok((None, Vec::new(), false));
     };
     let root = tree.root_node();
@@ -705,15 +694,17 @@ fn has_rust_pub(node: Node<'_>, src: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn parse_sample(lang: Lang, rel: &str, text: &str) -> (Option<String>, Vec<Symbol>, bool) {
+        parse_file(lang, rel, &ScannedFile::new(text.into(), None), false).unwrap()
+    }
+
     #[test]
     fn extracts_go_ts_python_rust_symbols() {
-        let (_, go_syms, _) = parse_file(
+        let (_, go_syms, _) = parse_sample(
             Lang::Go,
             "a.go",
             "// Package a does things.\npackage a\ntype Store interface{}\ntype Server struct{}\nfunc New() {}\nfunc (s *Server) Handle() {}\nfunc helper() {}\n",
-            false,
-        )
-        .unwrap();
+        );
         let go_names: Vec<_> = go_syms
             .iter()
             .map(|s| (s.name.as_str(), s.exported))
@@ -724,13 +715,11 @@ mod tests {
         assert!(go_names.contains(&("Server.Handle", true)));
         assert!(go_names.contains(&("helper", false)));
 
-        let (_, ts_syms, _) = parse_file(
+        let (_, ts_syms, _) = parse_sample(
             Lang::Tsx,
             "App.tsx",
             "export interface Props { id: string }\nexport default function App() { return <div/> }\nexport const helper = () => 1;\nfunction priv() {}\n",
-            false,
-        )
-        .unwrap();
+        );
         let ts_names: Vec<_> = ts_syms
             .iter()
             .map(|s| (s.name.as_str(), s.kind, s.exported))
@@ -740,13 +729,11 @@ mod tests {
         assert!(ts_names.contains(&("helper", SymbolKind::Func, true)));
         assert!(ts_names.contains(&("priv", SymbolKind::Func, false)));
 
-        let (py_doc, py_syms, _) = parse_file(
+        let (py_doc, py_syms, _) = parse_sample(
             Lang::Python,
             "svc.py",
             "\"\"\"Catalog service.\"\"\"\nclass Catalog:\n    pass\n@dec\ndef load_items():\n    pass\ndef _internal():\n    pass\n",
-            false,
-        )
-        .unwrap();
+        );
         assert_eq!(py_doc.as_deref(), Some("Catalog service."));
         let py_names: Vec<_> = py_syms
             .iter()
@@ -756,13 +743,11 @@ mod tests {
         assert!(py_names.contains(&("load_items", true)));
         assert!(py_names.contains(&("_internal", false)));
 
-        let (rs_doc, rs_syms, _) = parse_file(
+        let (rs_doc, rs_syms, _) = parse_sample(
             Lang::Rust,
             "lib.rs",
             "//! Core engine.\npub trait Engine {}\npub struct Kernel;\npub fn boot() {}\nfn secret() {}\n",
-            false,
-        )
-        .unwrap();
+        );
         assert_eq!(rs_doc.as_deref(), Some("Core engine."));
         let rs_names: Vec<_> = rs_syms
             .iter()

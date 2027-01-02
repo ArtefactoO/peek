@@ -4,9 +4,7 @@ use crate::sources::{self, children, closing, descendants, Source};
 use regex::Regex;
 use serde::Deserialize;
 use std::collections::BTreeMap;
-use std::fs;
 use std::ops::Range;
-use std::path::Path;
 use tree_sitter::Node;
 
 #[derive(Debug, Deserialize)]
@@ -53,7 +51,7 @@ fn default_window() -> usize {
 }
 
 pub fn check(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     include_dirs: &[String],
     rules: &[RouteGuardRule],
 ) -> Result<Vec<ArchViolation>, String> {
@@ -63,7 +61,7 @@ pub fn check(
     }
     let mut dirs = include_dirs.to_vec();
     dirs.push(".".into());
-    let files = sources::files(root, &dirs);
+    let files = scan.files(&dirs);
     for rule in rules {
         let context = format!("route_guards `{}`", rule.name);
         let globs = build_globset(&rule.files)?;
@@ -75,17 +73,19 @@ pub fn check(
         let required = rule.required_patterns()?;
 
         for file in files.iter().filter(|file| globs.is_match(file)) {
-            let text = fs::read_to_string(root.join(file))
+            let current = scan
+                .read(&scan.root.join(file))
                 .map_err(|err| format!("{context}: cannot read {file}: {err}"))?;
-            let source = Source::parse(file, &text);
+            let text = &current.text;
+            let source = current.source(sources::extension(file));
             let uncommented = source
                 .as_ref()
                 .map_or(text.as_str(), |source| source.uncommented.as_str());
             let code = source
                 .as_ref()
                 .map_or(text.as_str(), |source| source.code.as_str());
-            let lines = sources::line_starts(&text);
-            let secrets = crate::seclint::secret_ranges(&text);
+            let lines = sources::line_starts(text);
+            let secrets = crate::seclint::secret_ranges(text);
             let line_at = |offset| lines.partition_point(|start| *start <= offset);
             let limit = |offset| {
                 lines
@@ -127,7 +127,7 @@ pub fn check(
                 });
                 let escaped = source.as_ref().is_some_and(|source| {
                     source.escaped(
-                        &text,
+                        text,
                         start..registration_end.unwrap_or(entire.end()),
                         &["guard-ok", "arch-ok"],
                     )

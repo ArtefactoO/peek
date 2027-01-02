@@ -1,4 +1,4 @@
-use crate::policy::{issue, read_text, standards};
+use crate::policy::{issue, standards};
 use crate::report::{ReportIssue, Severity};
 use crate::sources::{children, unparenthesized, Source};
 use regex::Regex;
@@ -118,7 +118,7 @@ struct Entry {
 
 type Dictionary = BTreeMap<String, Entry>;
 
-pub fn check(root: &Path, cfg: &Config, env: Option<&str>) -> Vec<ReportIssue> {
+pub fn check(scan: &crate::scan::Scan<'_>, cfg: &Config, env: Option<&str>) -> Vec<ReportIssue> {
     if !cfg.enabled {
         return Vec::new();
     }
@@ -129,7 +129,7 @@ pub fn check(root: &Path, cfg: &Config, env: Option<&str>) -> Vec<ReportIssue> {
     let mut glossary = Vec::new();
     if let Some(file) = &cfg.glossary_file {
         let env = cfg.standards_dir_env.as_deref().or(env);
-        match Glossary::load(root, file, env).and_then(Glossary::compile) {
+        match Glossary::load(scan.root, file, env).and_then(Glossary::compile) {
             Ok(rules) => glossary = rules,
             Err(err) => issues.push(diagnostic("glossary-file", file, 1, err)),
         }
@@ -147,9 +147,10 @@ pub fn check(root: &Path, cfg: &Config, env: Option<&str>) -> Vec<ReportIssue> {
 
     let mut dictionaries = BTreeMap::new();
     for (locale, path) in &cfg.locales {
-        match read_text(root, path)
+        match scan
+            .safe_read(path)
             .map_err(|err| format!("cannot read locale {locale}: {err}"))
-            .and_then(|text| parse(path, &text))
+            .and_then(|current| parse(path, &current))
         {
             Ok(dict) => {
                 dictionaries.insert(locale, dict);
@@ -250,7 +251,8 @@ fn bad_spacing(value: &str) -> bool {
     SPACING.is_match(value)
 }
 
-fn parse(path: &str, text: &str) -> Result<Dictionary, String> {
+fn parse(path: &str, current: &crate::scan::ScannedFile) -> Result<Dictionary, String> {
+    let text = current.text.as_str();
     let mut dict = Dictionary::new();
     match crate::sources::extension(path) {
         "json" => {
@@ -263,7 +265,7 @@ fn parse(path: &str, text: &str) -> Result<Dictionary, String> {
         }
         "ts" | "js" | "mts" | "cts" | "mjs" | "cjs" => {
             // Module suffixes use the same object-literal grammar as TypeScript.
-            let source = Source::parse("locale.ts", text).ok_or("cannot parse dictionary")?;
+            let source = current.source("ts").ok_or("cannot parse dictionary")?;
             let root = source.tree.root_node();
             if root.has_error() {
                 return Err("invalid TypeScript/JavaScript dictionary syntax".into());
@@ -459,6 +461,8 @@ mod tests {
 
     #[test]
     fn flattened_keys_cannot_silently_overwrite() {
-        assert!(parse("locale.json", r#"{"a.b":"flat", "a":{"b":"nested"}}"#).is_err());
+        let file =
+            crate::scan::ScannedFile::new(r#"{"a.b":"flat", "a":{"b":"nested"}}"#.into(), None);
+        assert!(parse("locale.json", &file).is_err());
     }
 }

@@ -2,19 +2,19 @@ use crate::config::Config;
 use crate::indexer::RepoIndex;
 use globset::{Glob, GlobSetBuilder};
 use regex::Regex;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::report::ReportIssue;
 
 const LINE_REF_ESCAPE: &str = "<!-- ref-line-ok -->";
 
 pub fn collect_doc_lint_issues(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     cfg: &Config,
     index: &RepoIndex,
 ) -> Result<(usize, Vec<ReportIssue>), String> {
-    let files = collect_doc_files(root, &cfg.doc_lint.include, &cfg.doc_lint.exclude)?;
+    let root = scan.root;
+    let files = collect_doc_files(scan, &cfg.doc_lint.include, &cfg.doc_lint.exclude)?;
     let line_ref_re = Regex::new(
         r"[\w./-]+\.(?:go|rs|py|tsx|ts|jsx|js|sql|json|yaml|yml|toml|sh|md):(?:\d+)(?:-\d+)?",
     )
@@ -22,14 +22,9 @@ pub fn collect_doc_lint_issues(
     let md_link_re = Regex::new(r"!?\[[^\]]*\]\(([^)]+)\)").map_err(|e| e.to_string())?;
     let backtick_re = Regex::new(r"`([^`\n]+)`").map_err(|e| e.to_string())?;
 
-    let top_dirs: std::collections::BTreeSet<String> = fs::read_dir(root)
-        .ok()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
-        .map(|e| e.file_name().to_string_lossy().to_string())
-        .filter(|n| !n.starts_with('.'))
+    let top_dirs = scan
+        .root_dirs()
+        .filter(|name| !name.starts_with('.'))
         .collect();
 
     let mut issues = Vec::new();
@@ -40,7 +35,7 @@ pub fn collect_doc_lint_issues(
             .strip_prefix(root)
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
-        let Ok(content) = fs::read_to_string(path) else {
+        let Ok(current) = scan.read(path) else {
             issues.push(ReportIssue {
                 severity: crate::report::Severity::Error,
                 source: "doc",
@@ -54,6 +49,7 @@ pub fn collect_doc_lint_issues(
             continue;
         };
 
+        let content = current.text.as_str();
         // Line budget for AGENTS.md files prevents unbounded bloat
         let line_count = content.lines().count();
         for name in &doc.names {
@@ -88,7 +84,7 @@ pub fn collect_doc_lint_issues(
             }
         }
 
-        let (anchors, body_start_line) = parse_frontmatter_anchors(&content);
+        let (anchors, body_start_line) = parse_frontmatter_anchors(content);
 
         if cfg.doc_lint.check_anchors {
             for anchor in anchors {
@@ -258,8 +254,12 @@ fn mask_code_spans(line: &str) -> String {
     String::from_utf8(masked).expect("masking complete UTF-8 spans preserves UTF-8")
 }
 
-pub fn run_doc_lint(root: &Path, cfg: &Config, index: &RepoIndex) -> Result<(), String> {
-    let (file_count, issues) = collect_doc_lint_issues(root, cfg, index)?;
+pub fn run_doc_lint(
+    scan: &crate::scan::Scan<'_>,
+    cfg: &Config,
+    index: &RepoIndex,
+) -> Result<(), String> {
+    let (file_count, issues) = collect_doc_lint_issues(scan, cfg, index)?;
     if issues.is_empty() {
         println!(
             "doc-lint: {file_count} doc(s) ok (symbols indexed: {}) ✓",
@@ -289,7 +289,7 @@ fn doc_globs(patterns: &[String]) -> Result<globset::GlobSet, String> {
 }
 
 fn collect_doc_files(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     include: &[String],
     exclude: &[String],
 ) -> Result<Vec<DocFile>, String> {
@@ -299,24 +299,19 @@ fn collect_doc_files(
         return Ok(Vec::new());
     }
 
-    let ignore = crate::gitignore::GitIgnore::for_root(root);
+    let root = scan.root;
     let mut matched = std::collections::BTreeMap::new();
-    for entry in crate::sources::walk(root, root, &ignore) {
-        let Ok(entry) = entry else { continue };
-        let symlink = entry.file_type().is_symlink();
-        if !(entry.file_type().is_file() || symlink && entry.path().is_file()) {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(root) else {
+    for path in scan.paths_with_links(root, true) {
+        let symlink = path.is_symlink();
+        let Ok(rel) = path.strip_prefix(root) else {
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         if included.is_match(&rel_str) && !excluded.is_match(&rel_str) {
-            let canonical = entry
-                .path()
+            let canonical = path
                 .canonicalize()
-                .map_err(|e| format!("cannot resolve {}: {e}", entry.path().display()))?;
-            let candidate = (symlink, entry.path().to_path_buf());
+                .map_err(|e| format!("cannot resolve {}: {e}", path.display()))?;
+            let candidate = (symlink, path);
             let doc = matched.entry(canonical).or_insert_with(|| DocFile {
                 preferred: candidate.clone(),
                 names: Vec::new(),
@@ -416,6 +411,7 @@ fn extract_repo_path_candidate<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn parses_inline_and_block_anchors() {
@@ -497,7 +493,7 @@ mod tests {
             onboarding_tours: Default::default(),
         };
         let idx = crate::indexer::build_index(&tmp, &cfg.codemap).unwrap();
-        let err = run_doc_lint(&tmp, &cfg, &idx).unwrap_err();
+        let err = run_doc_lint(&crate::scan::Scan::new(&tmp), &cfg, &idx).unwrap_err();
         // Should catch all 5: agents_bloat, broken_anchor, broken_link, broken_path, line_ref
         assert!(err.contains("5 issue(s)"), "unexpected error: {err}");
         let _ = fs::remove_dir_all(&tmp);
@@ -511,7 +507,7 @@ mod tests {
         std::os::unix::fs::symlink("AGENTS.md", root.join("CLAUDE.md")).unwrap();
         std::os::unix::fs::symlink(".", root.join("loop")).unwrap();
         assert_eq!(
-            collect_doc_files(&root, &["CLAUDE.md".into()], &[])
+            collect_doc_files(&crate::scan::Scan::new(&root), &["CLAUDE.md".into()], &[])
                 .unwrap()
                 .into_iter()
                 .map(|doc| doc.preferred.1)
@@ -519,7 +515,7 @@ mod tests {
             vec![root.join("CLAUDE.md")]
         );
         assert_eq!(
-            collect_doc_files(&root, &["**/*.md".into()], &[])
+            collect_doc_files(&crate::scan::Scan::new(&root), &["**/*.md".into()], &[])
                 .unwrap()
                 .into_iter()
                 .map(|doc| doc.preferred.1)

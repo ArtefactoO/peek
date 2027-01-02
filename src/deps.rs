@@ -1,6 +1,7 @@
 use crate::archlint::build_globset;
 use crate::config::{ArchLintConfig, CodemapConfig};
 use crate::indexer::RepoIndex;
+use crate::scan::{Scan, ScannedFile};
 use crate::sources;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
@@ -171,11 +172,12 @@ impl DepGraph {
 }
 
 pub fn build_dep_graph(
-    root: &Path,
+    scan: &Scan<'_>,
     cfg: &CodemapConfig,
     index: &RepoIndex,
 ) -> Result<DepGraph, String> {
-    let files = crate::sources::files(root, &cfg.include_dirs);
+    let root = scan.root;
+    let files = scan.files(&cfg.include_dirs);
     let known = index.modules.keys().cloned().collect();
     let files = files
         .into_iter()
@@ -184,7 +186,7 @@ pub fn build_dep_graph(
                 && !cfg.excludes(file)
         })
         .collect();
-    let mut graph = graph_from_files(root, &files, &known, None, |path| {
+    let mut graph = graph_from_files(root, &files, &known, None, Some(scan), |path| {
         fs::read_to_string(root.join(path)).ok()
     })?;
     graph.known_modules = known;
@@ -220,6 +222,7 @@ pub fn affected_graph(
             .collect(),
         &known,
         Some(snapshot_paths),
+        None,
         read,
     )
 }
@@ -229,6 +232,7 @@ fn graph_from_files(
     files: &BTreeSet<String>,
     known_modules: &BTreeSet<String>,
     impact_paths: Option<&BTreeSet<String>>,
+    scan: Option<&Scan<'_>>,
     read: impl Fn(&str) -> Option<String>,
 ) -> Result<DepGraph, String> {
     let mut resolver = Resolver::new(root, files, known_modules, false);
@@ -237,13 +241,17 @@ fn graph_from_files(
     for rel in files {
         let ext = sources::extension(rel);
         let from_mod = module_dir(rel).to_owned();
-        let Some(src) = read(rel) else {
+        let current = match scan {
+            Some(scan) => scan.read(&root.join(rel)).ok(),
+            None => read(rel).map(|src| std::rc::Rc::new(ScannedFile::new(src, None))),
+        };
+        let Some(current) = current else {
             if matches!(ext, "ts" | "tsx" | "mts" | "js" | "jsx" | "mjs" | "cjs") {
                 graph.incomplete_ts_modules.insert(from_mod);
             }
             continue;
         };
-        let (imports, incomplete) = resolver.extract(rel, &src, &read)?;
+        let (imports, incomplete) = resolver.extract(rel, &current, &read)?;
         if incomplete {
             graph.incomplete_ts_modules.insert(from_mod.clone());
         }

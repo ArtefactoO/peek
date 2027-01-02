@@ -6,8 +6,6 @@ use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::Path;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -30,7 +28,7 @@ pub struct EnumSyncRule {
 }
 
 pub fn check(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     codemap: &CodemapConfig,
     rules: &[EnumSyncRule],
 ) -> Result<Vec<ArchViolation>, String> {
@@ -41,7 +39,7 @@ pub fn check(
         let target_regex =
             capture_regex(&rule.target_pattern, &format!("{context} target_pattern"))?;
         let source = match (&rule.source_openapi_enum, rule.source_files.is_empty(), &rule.source_pattern) {
-            (Some(location), true, None) => openapi_keys(root, codemap, location)
+            (Some(location), true, None) => openapi_keys(scan, codemap, location)
                 .map_err(|error| format!("{context}: {error}"))?,
             (None, false, Some(pattern)) => {
                 let paths: Vec<_> = rule.source_files.iter().map(|path| repo_path(path).to_owned()).collect();
@@ -50,10 +48,10 @@ pub fn check(
                 let mut keys = BTreeMap::new();
                 let mut dirs = codemap.include_dirs.clone();
                 dirs.push(".".into());
-                for file in sources::files(root, &dirs).into_iter().filter(|file| files.is_match(file)) {
-                    let content = read(root, &file, &context)?;
-                    let secrets = crate::seclint::secret_ranges(&content);
-                    for key in matches(&regex, &content) {
+                for file in scan.files(&dirs).into_iter().filter(|file| files.is_match(file)) {
+                    let content = read(scan, &file, &context)?;
+                    let secrets = crate::seclint::secret_ranges(&content.text);
+                    for key in matches(&regex, &content.text) {
                         let next = secrets.partition_point(|secret| secret.end <= key.start());
                         let secret = secrets.get(next).is_some_and(|secret| secret.start < key.end());
                         *keys.entry(key.as_str().to_owned()).or_default() |= secret;
@@ -63,8 +61,8 @@ pub fn check(
             }
             _ => return Err(format!("{context}: set exactly one source: source_files with source_pattern, or source_openapi_enum")),
         };
-        let target_content = read(root, target_path, &context)?;
-        let target: BTreeSet<_> = matches(&target_regex, &target_content)
+        let target_content = read(scan, target_path, &context)?;
+        let target: BTreeSet<_> = matches(&target_regex, &target_content.text)
             .map(|key| key.as_str())
             .collect();
         for (key, secret) in &source {
@@ -82,10 +80,10 @@ pub fn check(
             });
         }
         if rule.bidirectional {
-            let lines = sources::line_starts(&target_content);
-            let secrets = crate::seclint::secret_ranges(&target_content);
+            let lines = sources::line_starts(&target_content.text);
+            let secrets = crate::seclint::secret_ranges(&target_content.text);
             let mut extra = BTreeMap::new();
-            for key in matches(&target_regex, &target_content) {
+            for key in matches(&target_regex, &target_content.text) {
                 let name = key.as_str();
                 if source.contains_key(name) || rule.ignore.iter().any(|ignored| ignored == name) {
                     continue;
@@ -126,8 +124,12 @@ pub fn capture_regex(pattern: &str, context: &str) -> Result<Regex, String> {
     Ok(regex)
 }
 
-fn read(root: &Path, file: &str, context: &str) -> Result<String, String> {
-    fs::read_to_string(root.join(file))
+fn read(
+    scan: &crate::scan::Scan<'_>,
+    file: &str,
+    context: &str,
+) -> Result<std::rc::Rc<crate::scan::ScannedFile>, String> {
+    scan.read(&scan.root.join(file))
         .map_err(|err| format!("{context}: cannot read {file}: {err}"))
 }
 
@@ -138,7 +140,7 @@ fn matches<'a>(regex: &'a Regex, content: &'a str) -> impl Iterator<Item = regex
 }
 
 fn openapi_keys(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     codemap: &CodemapConfig,
     location: &str,
 ) -> Result<BTreeMap<String, bool>, String> {
@@ -151,7 +153,7 @@ fn openapi_keys(
         .as_deref()
         .map(repo_path)
         .ok_or("source_openapi_enum requires codemap.openapi")?;
-    let document: Value = serde_json::from_str(&read(root, file, "source_openapi_enum")?)
+    let document: Value = serde_json::from_str(&read(scan, file, "source_openapi_enum")?.text)
         .map_err(|err| format!("invalid OpenAPI JSON in {file}: {err}"))?;
     let schema = resolve_refs(&document, &document["components"]["schemas"][schema])?;
     let property = resolve_refs(&document, &schema["properties"][property])?;

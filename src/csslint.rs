@@ -5,7 +5,6 @@ use regex::Regex;
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::LazyLock;
 
 #[derive(Debug, Default, Deserialize)]
@@ -37,7 +36,11 @@ static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
 static SLOT: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\[\s*data-slot\s*(?:\]|(?:[~|^$*])?=)").unwrap());
 
-pub fn check(root: &Path, cfg: &Config, codemap: &CodemapConfig) -> Vec<ArchViolation> {
+pub fn check(
+    scan: &crate::scan::Scan<'_>,
+    cfg: &Config,
+    codemap: &CodemapConfig,
+) -> Vec<ArchViolation> {
     let violation = |rule: &str, file: &str, line, detail| ArchViolation {
         severity: Severity::Error,
         rule: rule.into(),
@@ -49,7 +52,7 @@ pub fn check(root: &Path, cfg: &Config, codemap: &CodemapConfig) -> Vec<ArchViol
     let mut issues = Vec::new();
     let mut imports = Vec::new();
     for file in &cfg.entry_files {
-        let css = match crate::policy::read_text(root, file) {
+        let css = match scan.safe_read(file) {
             Ok(css) => css,
             Err(err) => {
                 issues.push(violation(
@@ -61,7 +64,7 @@ pub fn check(root: &Path, cfg: &Config, codemap: &CodemapConfig) -> Vec<ArchViol
                 continue;
             }
         };
-        let source = Css::new(&css);
+        let source = Css::new(&css.text);
         let (layers, entry_imports) = source.layers_and_imports();
         imports.extend(
             entry_imports
@@ -106,7 +109,7 @@ pub fn check(root: &Path, cfg: &Config, codemap: &CodemapConfig) -> Vec<ArchViol
         }
     }
     if cfg.forbid_data_slot_overrides {
-        for file in crate::sources::files(root, &[".".into()]) {
+        for file in scan.files(&[".".into()]) {
             if crate::sources::extension(&file) != "css"
                 || codemap.excludes(&file)
                 || cfg
@@ -116,7 +119,7 @@ pub fn check(root: &Path, cfg: &Config, codemap: &CodemapConfig) -> Vec<ArchViol
             {
                 continue;
             }
-            let css = match crate::policy::read_text(root, &file) {
+            let css = match scan.safe_read(&file) {
                 Ok(css) => css,
                 Err(err) => {
                     issues.push(violation(
@@ -128,10 +131,10 @@ pub fn check(root: &Path, cfg: &Config, codemap: &CodemapConfig) -> Vec<ArchViol
                     continue;
                 }
             };
-            let source = Css::new(&css);
+            let source = Css::new(&css.text);
             for offset in source.slot_overrides() {
                 let line = source.line(offset);
-                if !source.slot_allowed(&css, line) {
+                if !source.slot_allowed(&css.text, line) {
                     issues.push(violation(
                         "css-data-slot-override",
                         &file,

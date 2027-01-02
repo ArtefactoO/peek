@@ -9,11 +9,12 @@ use std::path::Path;
 mod package_scripts;
 
 pub fn run_audit(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     cfg: &Config,
     index: &RepoIndex,
     deps: &DepGraph,
 ) -> Result<(), String> {
+    let root = scan.root;
     let mut ok_count = 0usize;
     let mut todo_count = 0usize;
 
@@ -66,7 +67,7 @@ pub fn run_audit(
         Ok(map) if crate::codemap::is_generated(&map) => (true, String::new()),
         Ok(map) => {
             let hint = if let Some(body) = crate::codemap::legacy_body(&map) {
-                let rendered = crate::codemap::render_codemap(root, cfg, index, deps).ok();
+                let rendered = crate::codemap::render_codemap(scan, cfg, index, deps).ok();
                 crate::codemap::legacy_migration_hint(body, rendered.as_deref())
             } else {
                 "existing map lacks the peek marker; run `peek codemap` to replace it".into()
@@ -248,7 +249,7 @@ pub fn run_audit(
         ),
     );
 
-    let (unit, integration) = crate::testhygiene::pyramid(root, &cfg.codemap);
+    let (unit, integration) = crate::testhygiene::pyramid(scan, &cfg.codemap);
     println!("  [INFO] Test pyramid: {unit} unit test file(s), {integration} integration/E2E test file(s)");
 
     println!("\naudit summary: {ok_count} ok, {todo_count} recommendation(s)");
