@@ -220,7 +220,7 @@ pub struct ExtraRoute {
 }
 
 pub fn extract_extra_routes(
-    root: &Path,
+    scan: &crate::scan::Scan<'_>,
     dirs: &[String],
     include_dirs: &[String],
 ) -> Result<Vec<ExtraRoute>, String> {
@@ -239,31 +239,24 @@ pub fn extract_extra_routes(
             .map_err(|e| e.to_string())?;
     let pkg_re = Regex::new(r"(?m)^\s*package\s+([a-zA-Z0-9_]+)").map_err(|e| e.to_string())?;
 
-    let ignore = crate::gitignore::GitIgnore::for_root(root);
+    let root = scan.root;
     // Collect exported Go path constants like `package deviceprotocol; const Prefix = "/..."`
     let mut pkg_consts: BTreeMap<String, String> = BTreeMap::new();
     for inc in include_dirs {
         let base = root.join(inc);
-        if !base.exists() {
-            continue;
-        }
-        for entry in crate::sources::walk(root, &base, &ignore).flatten() {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let p = entry.path();
+        for p in scan.paths(&base) {
             if p.extension().and_then(|s| s.to_str()) != Some("go")
                 || p.to_string_lossy().ends_with("_test.go")
             {
                 continue;
             }
-            let Ok(src) = fs::read_to_string(p) else {
+            let Ok(src) = scan.read(&p) else {
                 continue;
             };
-            let Some(pkg) = pkg_re.captures(&src).map(|c| c[1].to_string()) else {
+            let Some(pkg) = pkg_re.captures(&src.text).map(|c| c[1].to_string()) else {
                 continue;
             };
-            for cap in prefix_def_re.captures_iter(&src) {
+            for cap in prefix_def_re.captures_iter(&src.text) {
                 let name = &cap[1];
                 if name.chars().next().is_some_and(|c| c.is_uppercase()) {
                     pkg_consts.insert(format!("{pkg}.{name}"), cap[2].to_string());
@@ -275,13 +268,9 @@ pub fn extract_extra_routes(
     let mut out = Vec::new();
     for d in dirs {
         let base = root.join(d);
-        if !base.exists() {
-            continue;
-        }
-        let mut files: Vec<_> = crate::sources::walk(root, &base, &ignore)
-            .flatten()
-            .filter(|e| e.file_type().is_file())
-            .map(|e| e.path().to_path_buf())
+        let mut files: Vec<_> = scan
+            .paths(&base)
+            .into_iter()
             .filter(|p| {
                 p.extension().and_then(|s| s.to_str()) == Some("go")
                     && !p.to_string_lossy().ends_with("_test.go")
@@ -290,7 +279,7 @@ pub fn extract_extra_routes(
         files.sort();
 
         for path in files {
-            let Ok(src) = fs::read_to_string(&path) else {
+            let Ok(src) = scan.read(&path) else {
                 continue;
             };
             let rel = path
@@ -299,12 +288,12 @@ pub fn extract_extra_routes(
                 .unwrap_or_default();
 
             let mut prefixes: BTreeMap<String, String> = BTreeMap::new();
-            for cap in prefix_def_re.captures_iter(&src) {
+            for cap in prefix_def_re.captures_iter(&src.text) {
                 prefixes
                     .entry(cap[1].to_string())
                     .or_insert_with(|| cap[2].to_string());
             }
-            for cap in alias_def_re.captures_iter(&src) {
+            for cap in alias_def_re.captures_iter(&src.text) {
                 if let Some(resolved) = pkg_consts.get(&cap[2]) {
                     prefixes
                         .entry(cap[1].to_string())
@@ -312,13 +301,13 @@ pub fn extract_extra_routes(
                 }
             }
 
-            for cap in direct_re.captures_iter(&src) {
+            for cap in direct_re.captures_iter(&src.text) {
                 out.push(ExtraRoute {
                     file: rel.clone(),
                     pattern: cap[1].to_string(),
                 });
             }
-            for cap in concat_re.captures_iter(&src) {
+            for cap in concat_re.captures_iter(&src.text) {
                 let method = cap[1].trim();
                 let var = &cap[2];
                 let suffix = &cap[3];

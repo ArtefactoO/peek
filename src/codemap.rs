@@ -239,7 +239,7 @@ pub fn render_codemap(
     // Non-OpenAPI Go mux routes
     if !cfg.codemap.extra_routes_dirs.is_empty() {
         let routes = extract_extra_routes(
-            root,
+            scan,
             &cfg.codemap.extra_routes_dirs,
             &cfg.codemap.include_dirs,
         )?;
