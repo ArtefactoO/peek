@@ -140,19 +140,28 @@ impl<'a> Scan<'a> {
     }
 
     pub fn read(&self, path: &Path) -> io::Result<Rc<ScannedFile>> {
-        if let Some(file) = self.texts.borrow().get(path) {
-            return Ok(file.clone());
-        }
-        if let Some(name) = path.strip_prefix(self.root).ok().and_then(Path::to_str) {
-            match self.safe_read(name) {
-                Ok(file) => return Ok(file),
-                Err(err) if err.kind() == io::ErrorKind::InvalidData => {
-                    return Err(io::Error::new(
-                        err.kind(),
-                        "stream did not contain valid UTF-8",
-                    ));
+        // A trailing separator or dot requires a directory, even when Path compares it
+        // equal to an ordinary file. Let the original open report the OS error.
+        let last = path
+            .as_os_str()
+            .as_encoded_bytes()
+            .rsplit(|byte| std::path::is_separator(char::from(*byte)))
+            .next();
+        if !matches!(last, Some(b"" | b".")) {
+            if let Some(file) = self.texts.borrow().get(path) {
+                return Ok(file.clone());
+            }
+            if let Some(name) = path.strip_prefix(self.root).ok().and_then(Path::to_str) {
+                match self.safe_read(name) {
+                    Ok(file) => return Ok(file),
+                    Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                        return Err(io::Error::new(
+                            err.kind(),
+                            "stream did not contain valid UTF-8",
+                        ));
+                    }
+                    Err(_) => {}
                 }
-                Err(_) => {}
             }
         }
 
@@ -283,6 +292,29 @@ mod tests {
         scan.refresh_after_write();
         assert!(scan.paths(&root).contains(&root.join(created)));
         assert!(scan.safe_read(created.to_str().unwrap()).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn legacy_read_preserves_directory_requirement_on_cache_hit_and_miss() {
+        let root = std::env::temp_dir().join(format!("peek-scan-directory-{}", std::process::id()));
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/value.ts"), "export const A = 1;").unwrap();
+        let scan = Scan::new(&root);
+        for warm in [false, true] {
+            for suffix in ["/", "/."] {
+                let path = root.join(format!("src/value.ts{suffix}"));
+                let expected = fs::read_to_string(&path).unwrap_err();
+                let actual = scan.read(&path).err().unwrap();
+                assert_eq!(
+                    expected.raw_os_error(),
+                    actual.raw_os_error(),
+                    "warm={warm}"
+                );
+            }
+            let file = scan.read(&root.join("src/./value.ts")).unwrap();
+            assert!(Rc::ptr_eq(&file, &scan.safe_read("src/value.ts").unwrap()));
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 
