@@ -1,6 +1,7 @@
 use crate::{gitignore::GitIgnore, sources};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, FileType};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -18,7 +19,7 @@ pub struct Scan<'a> {
 }
 
 struct Entry {
-    path: PathBuf,
+    name: OsString,
     kind: FileType,
 }
 
@@ -37,7 +38,8 @@ impl<'a> Scan<'a> {
     pub fn refresh(&mut self, changed: &Path) {
         let path = self.root.join(changed);
         if let Some(file) = self.texts.get_mut().remove(&path) {
-            self.bytes.set(self.bytes.get() - file.text.len() - 1);
+            self.bytes
+                .set(self.bytes.get() - file.text.capacity().max(256));
         }
         // An atomic write can create the destination and its parent directories.
         for dir in path.ancestors().skip(1) {
@@ -82,7 +84,13 @@ impl<'a> Scan<'a> {
                 return;
             };
             for entry in entries.iter() {
-                self.visit(&entry.path, entry.kind, false, include_links, files);
+                self.visit(
+                    &path.join(&entry.name),
+                    entry.kind,
+                    false,
+                    include_links,
+                    files,
+                );
             }
         }
     }
@@ -94,12 +102,12 @@ impl<'a> Scan<'a> {
         let mut entries = Vec::new();
         let mut complete = true;
         for entry in fs::read_dir(path).ok()? {
-            match entry.and_then(|entry| Ok((entry.path(), entry.file_type()?))) {
-                Ok((path, kind)) => entries.push(Entry { path, kind }),
+            match entry.and_then(|entry| Ok((entry.file_name(), entry.file_type()?))) {
+                Ok((name, kind)) => entries.push(Entry { name, kind }),
                 Err(_) => complete = false,
             }
         }
-        entries.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
         let entries = Rc::<[Entry]>::from(entries);
         if complete {
             self.dirs
@@ -114,7 +122,7 @@ impl<'a> Scan<'a> {
             entries
                 .iter()
                 .filter(|entry| entry.kind.is_dir())
-                .filter_map(|entry| Some(entry.path.file_name()?.to_string_lossy().into_owned()))
+                .map(|entry| entry.name.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
         })
     }
@@ -164,11 +172,7 @@ impl<'a> Scan<'a> {
     fn remember(&self, path: PathBuf, text: String) -> Rc<ScannedFile> {
         // Keep memory bounded by both text size and syntax size, including trees
         // with many tiny nodes. Files beyond the budget still get checked.
-        let size = self
-            .bytes
-            .get()
-            .saturating_add(text.len())
-            .saturating_add(1);
+        let size = self.bytes.get().saturating_add(text.capacity().max(256));
         let retain = size <= 16 * 1024 * 1024;
         let file = Rc::new(ScannedFile::new(text, retain.then(|| self.nodes.clone())));
         if retain {
@@ -243,6 +247,11 @@ mod tests {
         let entries = scan.entries(&a).unwrap();
         assert_eq!(scan.paths(&root).len(), 2);
         assert!(Rc::ptr_eq(&entries, &scan.entries(&a).unwrap()));
+        // The index accepts literal roots while policy lists may normalize them.
+        let dotted = a.join(".");
+        let expected = dotted.join("view.tsx");
+        assert_eq!(scan.paths(&dotted)[0].as_os_str(), expected.as_os_str());
+
         assert_eq!(scan.paths(&root.join("src/vendor")).len(), 1);
         assert!(scan.paths(&root.join("missing")).is_empty());
 
