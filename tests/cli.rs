@@ -1068,3 +1068,6 @@ mod ui_copy;
 #[cfg(unix)]
 #[path = "wrapper/latest.rs"]
 mod wrapper_latest;
+
+#[path = "map_doctor/cases.rs"]
+mod map_doctor;

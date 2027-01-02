@@ -8,6 +8,7 @@ use crate::extractors::{
 };
 use crate::frontend::extract_frontend;
 use crate::indexer::RepoIndex;
+use crate::{write_cli_line, OutputFormat};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -366,8 +367,64 @@ pub fn render_codemap(
 
 pub enum Mode {
     Check,
+    CliCheck { project_only: bool },
     Sync,
     Replace,
+}
+
+#[derive(clap::Args)]
+pub struct Options {
+    /// Fail with non-zero exit if the file on disk differs from generated output
+    #[arg(long)]
+    check: bool,
+    /// Override output file (relative paths start at the project root)
+    #[arg(long)]
+    output: Option<String>,
+    /// Directory inside the project for CODEMAP.md
+    #[arg(long, conflicts_with = "output", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    out: Option<String>,
+    #[arg(long, default_value = "text")]
+    pub format: OutputFormat,
+}
+
+impl Options {
+    pub fn run(&self, root: &Path, mut cfg: Config) -> Result<u8, String> {
+        if let Some(dir) = &self.out {
+            cfg.codemap.output = Path::new(dir)
+                .join("CODEMAP.md")
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "map destination is not UTF-8")?;
+        }
+        let mode = if self.check {
+            Mode::CliCheck {
+                project_only: self.out.is_some(),
+            }
+        } else {
+            Mode::Replace
+        };
+        let index = crate::indexer::build_index(root, &cfg.codemap)?;
+        let deps = crate::deps::build_dep_graph(root, &cfg.codemap, &index)?;
+        let override_path = self.output.as_deref();
+        let result = codemap_status(root, &cfg, &index, &deps, override_path, mode)?;
+        let (ok, status) = match &result {
+            Ok(_) => (true, if self.check { "up-to-date" } else { "written" }),
+            Err(issue) => (false, issue.rule.as_str()),
+        };
+        match self.format {
+            OutputFormat::Json => write_cli_line(serde_json::json!({
+                "action": if self.check { "check" } else { "write" },
+                "path": override_path.unwrap_or(&cfg.codemap.output),
+                "status": status,
+                "ok": ok
+            }))?,
+            OutputFormat::Text => match result {
+                Ok(map) => write_cli_line(map.status)?,
+                Err(issue) => eprintln!("peek: {}", crate::seclint::redact(&issue.detail)),
+            },
+        }
+        Ok(u8::from(!ok))
+    }
 }
 
 fn sync_destination(root: &Path, output: &str) -> Result<Option<Vec<u8>>, String> {
@@ -391,11 +448,8 @@ pub fn run_codemap(
     cfg: &Config,
     index: &RepoIndex,
     deps: &DepGraph,
-    output_override: Option<&str>,
-    check: bool,
 ) -> Result<(), String> {
-    let mode = if check { Mode::Check } else { Mode::Replace };
-    match codemap_status(root, cfg, index, deps, output_override, mode)? {
+    match codemap_status(root, cfg, index, deps, None, Mode::Replace)? {
         Ok(map) => {
             println!("{}", map.status);
             Ok(())
@@ -426,8 +480,22 @@ pub fn codemap_status(
     };
     let rendered = render_codemap(root, cfg, index, deps)?;
 
-    if matches!(mode, Mode::Check) {
-        let existing = fs::read_to_string(&out_path).unwrap_or_default();
+    if matches!(mode, Mode::Check | Mode::CliCheck { .. }) {
+        let existing = match mode {
+            Mode::CliCheck { project_only } => {
+                let content = if project_only {
+                    atomicfile::read_project(root, Path::new(out_rel))
+                } else {
+                    fs::read(&out_path)
+                };
+                match content {
+                    Ok(bytes) => String::from_utf8(bytes).unwrap_or_default(),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(err) => return Err(format!("cannot read {}: {err}", out_path.display())),
+                }
+            }
+            _ => fs::read_to_string(&out_path).unwrap_or_default(),
+        };
         if existing != rendered {
             let marker_only =
                 legacy_body(&existing).is_some_and(|body| body_matches(body, &rendered));

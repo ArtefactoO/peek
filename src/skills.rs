@@ -116,23 +116,36 @@ impl Skills<'_> {
             .collect()
     }
 
-    pub fn doctor(&self) -> Result<(), String> {
+    pub fn doctor(&self, json: bool) -> Result<(Vec<serde_json::Value>, usize), String> {
+        let mut entries = Vec::new();
+        let mut missing_required = 0;
         for (name, path) in &self.entries {
+            if self.strict && path.is_none() {
+                missing_required += 1;
+            }
+            if json {
+                let name = valid_name(name).then(|| crate::seclint::redact(name));
+                let status = if path.is_some() {
+                    "ok"
+                } else if name.is_some() {
+                    "missing"
+                } else {
+                    "invalid-name"
+                };
+                entries.push(
+                    serde_json::json!({"name": name, "required": self.strict, "status": status}),
+                );
+                continue;
+            }
             let line = if let Some(path) = path {
                 format!("  [OK]   {name} {}", path.display())
             } else {
                 let tag = if self.strict { "MISS" } else { "WARN" };
                 format!("  [{tag}] {name:?}")
             };
-            println!("{}", crate::seclint::redact(&line));
+            crate::write_cli_line(crate::seclint::redact(&line))?;
         }
-        let missing = self.issues().len();
-        if self.strict && missing > 0 {
-            return Err(format!(
-                "doctor: {missing} required skill(s) missing or invalid"
-            ));
-        }
-        Ok(())
+        Ok((entries, missing_required))
     }
 }
 

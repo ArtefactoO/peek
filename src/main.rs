@@ -42,7 +42,8 @@ mod testhygiene;
 mod uipolicy;
 
 use clap::{Args, Parser, Subcommand};
-use std::path::PathBuf;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 #[derive(Parser)]
@@ -75,6 +76,13 @@ struct CheckOptions {
     report: report::Options,
 }
 
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+enum OutputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
 #[derive(Subcommand)]
 enum Commands {
     /// Auto-detect stack and bootstrap .peek.toml, AGENTS.md, hooks, and CODEMAP.md
@@ -84,14 +92,8 @@ enum Commands {
         force: bool,
     },
     /// Generate or verify the repository CODEMAP.md
-    Codemap {
-        /// Fail with non-zero exit if the file on disk differs from generated output
-        #[arg(long)]
-        check: bool,
-        /// Override output path relative to repo root
-        #[arg(long)]
-        output: Option<String>,
-    },
+    #[command(visible_alias = "codemap")]
+    Map(codemap::Options),
     /// Validate documentation links, line-ref rules, AGENTS.md budgets, and live code anchors
     DocLint(report::Options),
     /// Enforce architectural import boundaries, forbidden patterns, and god-file size budgets
@@ -184,7 +186,7 @@ enum Commands {
         limit: usize,
     },
     /// Check configured developer tools and agent skills
-    Doctor,
+    Doctor(doctor::Options),
 }
 
 fn main() -> ExitCode {
@@ -193,6 +195,12 @@ fn main() -> ExitCode {
         Commands::Status(options) => return status::run(cli.config.as_deref(), options),
         Commands::Summary(options) => return summary::run(options),
         Commands::Diff(options) => return summary::diff(options),
+        Commands::Map(options) => {
+            return run_diagnostic(&cli, options.format, |root, cfg| options.run(root, cfg));
+        }
+        Commands::Doctor(options) => {
+            return run_diagnostic(&cli, options.format(), |root, cfg| options.run(root, &cfg));
+        }
         _ => {}
     }
     if let Err(err) = run(cli) {
@@ -200,6 +208,34 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn run_diagnostic(
+    cli: &Cli,
+    format: OutputFormat,
+    run: impl FnOnce(&Path, config::Config) -> Result<u8, String>,
+) -> ExitCode {
+    let result = (|| {
+        let (root, path) = config::find_repo_root(cli.config.as_deref())?;
+        run(&root, config::load_config(&path)?)
+    })();
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            eprintln!("peek: {}", seclint::redact(&err));
+            if matches!(format, OutputFormat::Json) {
+                let _ = write_cli_line(serde_json::json!({"ok": false, "status": "error"}));
+            }
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn write_cli_line(line: impl std::fmt::Display) -> Result<(), String> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{line}")
+        .and_then(|()| stdout.flush())
+        .map_err(|error| format!("cannot write stdout: {error}"))
 }
 
 fn run(cli: Cli) -> Result<(), String> {
@@ -222,7 +258,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if preserve {
                 println!("init: preserved existing {}", cfg.codemap.output);
             } else {
-                codemap::run_codemap(&root, &cfg, &index, &dep_graph, None, false)?;
+                codemap::run_codemap(&root, &cfg, &index, &dep_graph)?;
             }
             println!();
             audit::run_audit(&root, &cfg, &index, &dep_graph)?;
@@ -279,11 +315,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Commands::Init { .. } | Commands::Status(_) | Commands::Summary(_) | Commands::Diff(_) => {
             unreachable!()
         }
-        Commands::Codemap { check, output } => {
-            let index = indexer::build_index(&root, &cfg.codemap)?;
-            let dep_graph = deps::build_dep_graph(&root, &cfg.codemap, &index)?;
-            codemap::run_codemap(&root, &cfg, &index, &dep_graph, output.as_deref(), check)
-        }
+        Commands::Map(_) | Commands::Doctor(_) => unreachable!(),
         Commands::DocLint(options) => {
             let index = indexer::build_index(&root, &cfg.codemap)?;
             if options.legacy() {
@@ -389,14 +421,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             }
             Ok(())
-        }
-        Commands::Doctor => {
-            let tools = doctor::run_doctor(&cfg.doctor);
-            let skills = cfg
-                .skills
-                .as_ref()
-                .map(|skills| skills.inspect(&root).doctor());
-            tools.and(skills.unwrap_or(Ok(())))
         }
         Commands::HookStop { .. }
         | Commands::InstallHooks { .. }
