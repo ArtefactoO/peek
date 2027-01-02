@@ -35,17 +35,9 @@ impl<'a> Scan<'a> {
         }
     }
 
-    pub fn refresh(&mut self, changed: &Path) {
-        let path = self.root.join(changed);
-        if let Some(file) = self.texts.get_mut().remove(&path) {
-            self.bytes
-                .set(self.bytes.get() - file.text.capacity().max(256));
-        }
-        // An atomic write can create the destination and its parent directories.
-        for dir in path.ancestors().skip(1) {
-            self.dirs.get_mut().remove(dir);
-        }
-        self.ignore = GitIgnore::for_root(self.root);
+    pub fn refresh_after_write(&mut self) {
+        // A write can change directory listings and invalidate alternate spellings of a path.
+        *self = Self::new(self.root);
     }
 
     pub fn paths(&self, base: &Path) -> Vec<PathBuf> {
@@ -274,10 +266,10 @@ mod tests {
             crate::atomicfile::WriteMode::Unconditional,
         )
         .unwrap();
-        scan.refresh(changed);
+        scan.refresh_after_write();
         let updated = scan.safe_read("src/a/view.tsx").unwrap();
         assert!(!Rc::ptr_eq(&tree, &updated.tree(tsx).unwrap().unwrap()));
-        assert!(Rc::ptr_eq(&b, &scan.safe_read("src/b/view.tsx").unwrap()));
+        assert_eq!(b.text, scan.safe_read("src/b/view.tsx").unwrap().text);
 
         let created = Path::new("src/generated/new.ts");
         assert!(scan.safe_read(created.to_str().unwrap()).is_err());
@@ -288,7 +280,7 @@ mod tests {
             crate::atomicfile::WriteMode::IfAbsent,
         )
         .unwrap();
-        scan.refresh(created);
+        scan.refresh_after_write();
         assert!(scan.paths(&root).contains(&root.join(created)));
         assert!(scan.safe_read(created.to_str().unwrap()).is_ok());
         fs::remove_dir_all(&root).unwrap();

@@ -39,7 +39,7 @@ pub fn reductions(
 }
 
 pub fn run(
-    scan: &crate::scan::Scan<'_>,
+    scan: &mut crate::scan::Scan<'_>,
     config_path: &Path,
     cfg: &Config,
     check: bool,
@@ -97,7 +97,9 @@ pub fn run(
         rewritten.as_bytes(),
         crate::atomicfile::WriteMode::IfMatches(raw.as_bytes()),
     )
-    .map_err(|e| format!("cannot write {}: {e}", config_path.display()))
+    .map_err(|e| format!("cannot write {}: {e}", config_path.display()))?;
+    scan.refresh_after_write();
+    Ok(())
 }
 
 #[derive(Deserialize)]

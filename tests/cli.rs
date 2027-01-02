@@ -1068,3 +1068,6 @@ mod ui_copy;
 #[cfg(unix)]
 #[path = "wrapper/latest.rs"]
 mod wrapper_latest;
+
+#[path = "scan_refresh/cases.rs"]
+mod scan_refresh;

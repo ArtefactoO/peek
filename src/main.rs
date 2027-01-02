@@ -227,8 +227,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if preserve {
                 println!("init: preserved existing {}", cfg.codemap.output);
             } else {
-                codemap::run_codemap(&scan, &cfg, &index, &dep_graph, None, false)?;
-                scan.refresh(std::path::Path::new(&cfg.codemap.output));
+                codemap::run_codemap(&mut scan, &cfg, &index, &dep_graph, None, false)?;
             }
             println!();
             audit::run_audit(&scan, &cfg, &index, &dep_graph)?;
@@ -284,10 +283,17 @@ fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Commands::Init { .. } | Commands::Status(_) | Commands::Summary { .. } => unreachable!(),
         Commands::Codemap { check, output } => {
-            let scan = scan::Scan::new(&root);
+            let mut scan = scan::Scan::new(&root);
             let index = indexer::scan_index(&scan, &cfg.codemap, false)?;
             let dep_graph = deps::build_dep_graph(&scan, &cfg.codemap, &index)?;
-            codemap::run_codemap(&scan, &cfg, &index, &dep_graph, output.as_deref(), check)
+            codemap::run_codemap(
+                &mut scan,
+                &cfg,
+                &index,
+                &dep_graph,
+                output.as_deref(),
+                check,
+            )
         }
         Commands::DocLint(options) => {
             let scan = scan::Scan::new(&root);
@@ -331,7 +337,7 @@ fn run(cli: Cli) -> Result<(), String> {
             run_checks(&root, &cfg, &options, false, ratchet.then_some(&cfg_path)).map(drop)
         }
         Commands::Ratchet { check } => {
-            ratchet::run(&scan::Scan::new(&root), &cfg_path, &cfg, check, false)
+            ratchet::run(&mut scan::Scan::new(&root), &cfg_path, &cfg, check, false)
         }
         Commands::MergeCodemap {
             base: _,
@@ -434,17 +440,13 @@ fn run_checks(
     } else {
         codemap::Mode::Sync
     };
-    let codemap = codemap::codemap_status(&scan, cfg, &index, &deps, None, mode);
-    if !check && matches!(&codemap, Ok(Ok(_))) {
-        scan.refresh(std::path::Path::new(&cfg.codemap.output));
-    }
+    let codemap = codemap::codemap_status(&mut scan, cfg, &index, &deps, None, mode);
     let ratcheted;
     let cfg = if let Some(path) = ratchet_path {
         if let Err(error) = codemap {
             return Err(error);
         }
-        ratchet::run(&scan, path, cfg, false, !options.report.legacy())?;
-        scan.refresh(path);
+        ratchet::run(&mut scan, path, cfg, false, !options.report.legacy())?;
         ratcheted = config::load_config(path)?;
         &ratcheted
     } else {

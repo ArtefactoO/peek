@@ -151,7 +151,7 @@ fn collect_stop_issues(
                     write_mode,
                 )
                 .map_err(|e| format!("failed to write {}: {e}", out_path.display()))?;
-                scan.refresh(Path::new(out_rel));
+                scan.refresh_after_write();
             }
         } else {
             details.push(format!(

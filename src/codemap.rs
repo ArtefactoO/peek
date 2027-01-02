@@ -389,7 +389,7 @@ fn sync_destination(root: &Path, output: &str) -> Result<Option<Vec<u8>>, String
 }
 
 pub fn run_codemap(
-    scan: &Scan<'_>,
+    scan: &mut Scan<'_>,
     cfg: &Config,
     index: &RepoIndex,
     deps: &DepGraph,
@@ -412,7 +412,7 @@ pub struct CheckedMap {
 }
 
 pub fn codemap_status(
-    scan: &Scan<'_>,
+    scan: &mut Scan<'_>,
     cfg: &Config,
     index: &RepoIndex,
     deps: &DepGraph,
@@ -483,6 +483,7 @@ pub fn codemap_status(
             format!("failed to write {}: {err}", out_path.display())
         }
     })?;
+    scan.refresh_after_write();
     Ok(Ok(CheckedMap {
         status: format!(
             "codemap: wrote {} ({} bytes, {} modules, {} symbols)",
